@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import RepeatedKFold
 
-from .experiment_log import acceptance_rule, log_experiment
+from .experiment_log import accept, accept_reason, log_experiment
 
 
 @dataclass
@@ -117,6 +117,7 @@ def run_experiment(
     baseline_registry_c: Optional[float] = None,
     baseline_trial_like_c: Optional[float] = None,
     baseline_stress_c: Optional[float] = None,
+    rule: str = "performance",
     min_delta: float = 0.002,
     path: str = "experiments/results.csv",
 ) -> ExperimentResult:
@@ -238,13 +239,29 @@ def run_experiment(
         wins = sum(1 for fr in fold_results if fr.registry_c > baseline_registry_c)
         wins_out_of_folds = wins
 
-    kept = acceptance_rule(
-        paired_delta=paired_delta_mean,
-        trial_like_c=mean_trial_like_c,
-        stress_c=mean_stress_c,
-        baseline_trial_like=baseline_trial_like_c,
-        baseline_stress=baseline_stress_c,
-        min_delta=min_delta,
+    kept, reject_reason = accept_reason(
+        ExperimentRecord(
+            run_id="",
+            timestamp="",
+            phase="D3",
+            idea=idea,
+            description=change,
+            rule=rule,
+            paired_delta=paired_delta_mean,
+            wins=wins_out_of_folds,
+            trial_like_delta=(
+                mean_trial_like_c - baseline_trial_like_c
+                if mean_trial_like_c is not None and baseline_trial_like_c is not None
+                else None
+            ),
+            stress_delta=(
+                mean_stress_c - baseline_stress_c
+                if mean_stress_c is not None and baseline_stress_c is not None
+                else None
+            ),
+            stress_shift_delta=None,
+        ),
+        rule,
     )
 
     result = ExperimentResult(
@@ -265,13 +282,13 @@ def run_experiment(
         idea=idea,
         phase="D3",
         description=change,
+        rule=rule,
         registry_c=mean_registry_c,
         trial_like_c=mean_trial_like_c,
         stress_c=mean_stress_c,
         paired_delta=paired_delta_mean,
         wins=wins_out_of_folds,
         runtime_s=runtime_sec,
-        kept=kept,
         path=results_path,
     )
     return result

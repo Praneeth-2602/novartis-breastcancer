@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
+
 from ..utils import RESULTS_CSV, append_result, read_results
 
 # Full D3 schema column order (spec Section 1 / D3).
@@ -162,7 +164,7 @@ def log_experiment(
     idea: str,
     phase: str,
     description: str,
-    rule: Optional[str] = None,
+    rule: str,
     config_hash: Optional[str] = None,
     git_hash: Optional[str] = None,
     n_repeats: int = 10,
@@ -180,17 +182,40 @@ def log_experiment(
     stress_shift_c: Optional[float] = None,
     stress_shift_delta: Optional[float] = None,
     runtime_s: Optional[float] = None,
-    kept: bool = False,
-    reject_reason: str = "",
     superseded: bool = False,
     path: Path = RESULTS_CSV,
 ) -> ExperimentRecord:
-    """Append one experiment row using the D3 schema and return the record."""
+    """Append one experiment row using the D3 schema and return the record.
+
+    ``kept`` and ``reject_reason`` are always derived from :func:`accept`
+    — never set by hand.
+    """
     # Ensure the CSV is migrated before appending
     migrate_results_csv(path)
 
     if git_hash is None:
         git_hash = _current_git_hash()
+
+    # Build a record-like object for accept() evaluation
+    _row_for_accept = ExperimentRecord(
+        run_id="",
+        timestamp="",
+        phase=phase,
+        idea=idea,
+        description=description,
+        rule=rule,
+        paired_delta=paired_delta,
+        wins=wins,
+        n_pairs=n_pairs,
+        trial_like_c=trial_like_c,
+        trial_like_delta=trial_like_delta,
+        stress_c=stress_c,
+        stress_delta=stress_delta,
+        stress_shift_c=stress_shift_c,
+        stress_shift_delta=stress_shift_delta,
+    )
+
+    kept, reject_reason = accept_reason(_row_for_accept, rule)
 
     record = ExperimentRecord(
         run_id=str(uuid.uuid4()),
@@ -222,3 +247,145 @@ def log_experiment(
     )
     append_result(record.to_row(), path=path)
     return record
+
+
+def accept(row, rule: str) -> bool:
+    """Return True if the experiment clears the acceptance rule.
+
+    Parameters
+    ----------
+    row : ExperimentRecord or dict-like
+        Must have attributes/keys: paired_delta, wins, trial_like_delta,
+        stress_delta, stress_shift_delta.
+    rule : str
+        Either "performance" or "robustness".
+
+    Returns
+    -------
+    bool
+
+    Raises
+    ------
+    ValueError
+        If rule is unknown.
+    """
+    tol = 0.002
+
+    def _get(obj, name):
+        if hasattr(obj, name):
+            return getattr(obj, name)
+        return obj.get(name)
+
+    paired_delta = _get(row, "paired_delta")
+    wins = _get(row, "wins")
+    trial_like_delta = _get(row, "trial_like_delta")
+    stress_delta = _get(row, "stress_delta")
+    stress_shift_delta = _get(row, "stress_shift_delta")
+
+    no_harm = (
+        (trial_like_delta is None or trial_like_delta >= -tol)
+        and (stress_delta is None or stress_delta >= -tol)
+        and (stress_shift_delta is None or stress_shift_delta >= -tol)
+    )
+
+    if rule == "performance":
+        return (
+            paired_delta is not None
+            and paired_delta >= 0.002
+            and wins is not None
+            and wins >= 30
+            and no_harm
+        )
+    if rule == "robustness":
+        helps = (
+            (trial_like_delta is not None and trial_like_delta >= 0.002)
+            or (stress_delta is not None and stress_delta >= 0.002)
+        )
+        return (
+            paired_delta is not None
+            and paired_delta >= -0.003
+            and helps
+            and no_harm
+        )
+    raise ValueError(f"Unknown rule: {rule!r}")
+
+
+def accept_reason(row, rule: str) -> tuple[bool, str]:
+    """Return (kept, reject_reason) from accept().
+
+    kept and reject_reason are always derived from accept(); never set by hand.
+    """
+    kept = accept(row, rule)
+    if kept:
+        return True, ""
+
+    tol = 0.002
+    reasons = []
+
+    def _get(obj, name):
+        if hasattr(obj, name):
+            return getattr(obj, name)
+        return obj.get(name)
+
+    paired_delta = _get(row, "paired_delta")
+    wins = _get(row, "wins")
+    trial_like_delta = _get(row, "trial_like_delta")
+    stress_delta = _get(row, "stress_delta")
+    stress_shift_delta = _get(row, "stress_shift_delta")
+
+    if paired_delta is None:
+        reasons.append("missing paired_delta")
+    elif rule == "performance" and paired_delta < 0.002:
+        reasons.append(f"paired_delta {paired_delta:.4f} < 0.002")
+    elif rule == "robustness" and paired_delta < -0.003:
+        reasons.append(f"paired_delta {paired_delta:.4f} < -0.003")
+
+    if rule == "performance" and (wins is None or wins < 30):
+        reasons.append(f"wins {wins} < 30")
+
+    if trial_like_delta is not None and trial_like_delta < -tol:
+        reasons.append(f"trial_like_delta {trial_like_delta:.4f} < -{tol}")
+    if stress_delta is not None and stress_delta < -tol:
+        reasons.append(f"stress_delta {stress_delta:.4f} < -{tol}")
+    if stress_shift_delta is not None and stress_shift_delta < -tol:
+        reasons.append(f"stress_shift_delta {stress_shift_delta:.4f} < -{tol}")
+
+    if rule == "robustness":
+        helps = (
+            (trial_like_delta is not None and trial_like_delta >= 0.002)
+            or (stress_delta is not None and stress_delta >= 0.002)
+        )
+        if not helps:
+            reasons.append("no improvement in trial_like_delta or stress_delta")
+
+    if not reasons:
+        reasons.append("rejected by accept()")
+
+    return False, "; ".join(reasons)
+
+
+def check_duplicate_members(oof_predictions: dict[str, np.ndarray]) -> None:
+    """Duplicate-member guard.
+
+    All pairwise Spearman of OOF predictions between different experiments'
+    members must be below 0.999. Fail loudly on any exception — no blanket
+    try/except.
+    """
+    from scipy.stats import spearmanr
+
+    names = list(oof_predictions.keys())
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            name1, name2 = names[i], names[j]
+            o1 = np.asarray(oof_predictions[name1], dtype=float).ravel()
+            o2 = np.asarray(oof_predictions[name2], dtype=float).ravel()
+            if len(o1) != len(o2):
+                raise ValueError(
+                    f"OOF length mismatch: {name1} ({len(o1)}) vs {name2} ({len(o2)})"
+                )
+            rho, _ = spearmanr(o1, o2)
+            if rho is not None and rho >= 0.999:
+                raise ValueError(
+                    f"Duplicate members detected: {name1} and {name2} have "
+                    f"Spearman {rho:.6f} >= 0.999"
+                )

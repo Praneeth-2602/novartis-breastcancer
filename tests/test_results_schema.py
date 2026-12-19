@@ -108,8 +108,6 @@ def test_log_experiment_uses_new_schema():
             stress_shift_c=0.59,
             stress_shift_delta=0.001,
             runtime_s=10.5,
-            kept=True,
-            reject_reason="",
             superseded=False,
             path=tmp,
         )
@@ -124,6 +122,8 @@ def test_log_experiment_uses_new_schema():
         assert row["idea"] == "test experiment"
         assert row["phase"] == "D3"
         assert row["rule"] == "robustness"
+        # kept/reject_reason are derived from accept()
+        assert row["kept"] in ("True", "False")
     finally:
         tmp.unlink(missing_ok=True)
 
