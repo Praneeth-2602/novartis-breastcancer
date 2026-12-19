@@ -45,6 +45,128 @@ def per_studytype_rank_normalize(
     return out
 
 
+class TypeRankNorm:
+    """Per-STUDYTYPE rank-normalization transformer (E1).
+
+    Applies to numeric columns with more than 3 unique values. Skips binary,
+    one-hot, and indicator columns. NaN stays NaN.
+
+    Within each STUDYTYPE group, replaces each value by its percentile rank
+    within that group's rows (average ties). Fit on the training fold, then
+    transform the held-out fold separately to avoid leakage.
+
+    If a group has fewer than ``small_group_threshold`` rows at inference,
+    falls back to mapping through the training set's empirical CDF (type 2)
+    and logs a warning.
+    """
+
+    def __init__(
+        self,
+        min_unique: int = 4,
+        small_group_threshold: int = 50,
+    ):
+        self.min_unique = min_unique
+        self.small_group_threshold = small_group_threshold
+        self._continuous_cols: list[str] = []
+        self._rank_maps: dict[tuple, dict[float, float]] = {}
+        self._fitted = False
+
+    def fit(self, X: pd.DataFrame, studytype: pd.Series) -> "TypeRankNorm":
+        """Learn rank mappings from training data within each STUDYTYPE.
+
+        Parameters
+        ----------
+        X : pd.DataFrame
+            Training feature frame.
+        studytype : pd.Series
+            STUDYTYPE label per row, aligned with X.
+        """
+        X = X.copy()
+        X["_st"] = np.asarray(studytype)
+
+        numeric_cols = [
+            c for c in X.select_dtypes(include="number").columns if c != "_st"
+        ]
+        self._continuous_cols = []
+        for col in numeric_cols:
+            if X[col].nunique(dropna=True) > self.min_unique:
+                self._continuous_cols.append(col)
+
+        self._rank_maps = {}
+        for st in X["_st"].unique():
+            mask = X["_st"] == st
+            for col in self._continuous_cols:
+                vals = X.loc[mask, col].dropna()
+                if len(vals) == 0:
+                    continue
+                ranked = vals.rank(method="average", pct=True)
+                val_to_rank: dict[float, float] = {}
+                for v, r in zip(vals.values, ranked.values):
+                    if v not in val_to_rank:
+                        val_to_rank[float(v)] = float(r)
+                self._rank_maps[(st, col)] = val_to_rank
+
+        self._fitted = True
+        return self
+
+    def transform(self, X: pd.DataFrame, studytype: pd.Series) -> pd.DataFrame:
+        """Apply learned rank mappings to X.
+
+        Parameters
+        ----------
+        X : pd.DataFrame
+            Feature frame to transform.
+        studytype : pd.Series
+            STUDYTYPE label per row, aligned with X.
+
+        Returns
+        -------
+        pd.DataFrame
+            Copy of X with continuous columns rank-normalized within each
+            STUDYTYPE. Non-continuous columns are unchanged. NaN stays NaN.
+        """
+        if not self._fitted:
+            raise ValueError("TypeRankNorm must be fit before transform")
+
+        X = X.copy()
+        X["_st"] = np.asarray(studytype)
+
+        # Ensure continuous columns are float so rank assignment doesn't
+        # trigger int64 -> float64 dtype warnings.
+        for col in self._continuous_cols:
+            if col in X.columns:
+                X[col] = X[col].astype(float)
+
+        import warnings
+
+        for col in self._continuous_cols:
+            for st in X["_st"].unique():
+                mask = X["_st"] == st
+                group_size = int(mask.sum())
+
+                if group_size < self.small_group_threshold:
+                    warnings.warn(
+                        f"STUDYTYPE {st} has {group_size} rows, fewer than "
+                        f"{self.small_group_threshold}; using training empirical "
+                        f"CDF for column '{col}'",
+                        stacklevel=2,
+                    )
+                    rank_map = self._rank_maps.get((st, col), {})
+                    X.loc[mask, col] = X.loc[mask, col].astype(float).map(rank_map)
+                else:
+                    ranked = X.loc[mask, col].astype(float).rank(method="average", pct=True)
+                    X.loc[mask, col] = ranked
+
+        return X.drop(columns=["_st"])
+
+    def fit_transform(
+        self, X: pd.DataFrame, studytype: pd.Series
+    ) -> pd.DataFrame:
+        """Fit on X then transform X."""
+        self.fit(X, studytype)
+        return self.transform(X, studytype)
+
+
 def prior_therapy_features(df: pd.DataFrame) -> pd.DataFrame:
     """Candidate features from HR+/HER2- literature on prior systemic therapy.
 
