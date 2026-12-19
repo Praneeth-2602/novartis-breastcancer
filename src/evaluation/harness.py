@@ -263,13 +263,14 @@ def run_experiment(
 
     log_experiment(
         idea=idea,
-        change=change,
+        phase="D3",
+        description=change,
         registry_c=mean_registry_c,
         trial_like_c=mean_trial_like_c,
         stress_c=mean_stress_c,
         paired_delta=paired_delta_mean,
-        wins_out_of_folds=wins_out_of_folds,
-        runtime_sec=runtime_sec,
+        wins=wins_out_of_folds,
+        runtime_s=runtime_sec,
         kept=kept,
         path=results_path,
     )

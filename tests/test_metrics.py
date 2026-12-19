@@ -120,3 +120,30 @@ def test_trial_like_c_has_row_and_event_counts(baseline_ctx):
     assert "trial_like_events" in result
     assert result["trial_like_rows"] > 0
     assert result["trial_like_events"] >= 0
+
+
+def test_stress_metrics_computable(baseline_ctx):
+    """stress_c and stress_shift_c can be computed with a model factory + F."""
+    from src.models.cox_ridge import CoxRidge
+    from src.features.baseline import feature_groups, usable_columns
+
+    keep = usable_columns(baseline_ctx["F"])
+    F = baseline_ctx["F"][keep].reset_index(drop=True)
+
+    calc = BaselineMetrics(
+        baseline_ctx["folds"],
+        baseline_ctx["T"],
+        baseline_ctx["E"],
+        baseline_ctx["trial_like_mask"],
+        baseline_oof=baseline_ctx["baseline_oof"],
+        ids=baseline_ctx["ids"],
+    )
+    result = calc.compute(
+        baseline_ctx["baseline_oof"],
+        model_factory=lambda: CoxRidge(l2=1.0, cols=F.columns.tolist()),
+        F=F,
+    )
+    assert "stress_c" in result
+    assert "stress_shift_c" in result
+    assert not np.isnan(result["stress_c"])
+    assert not np.isnan(result["stress_shift_c"])
