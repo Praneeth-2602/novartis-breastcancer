@@ -20,7 +20,7 @@ from ..data.load import (
     TARGET_EVENT,
     ID_COL,
 )
-from ..features.baseline import build_features
+from ..features.baseline import build_features, usable_columns, feature_groups
 from ..features.engineer import TypeRankNorm, RankNormModel
 from .harness import run_experiment
 from ..models.cox_ridge import CoxRidge
@@ -136,8 +136,20 @@ def _long_cols(cols: list[str]) -> list[str]:
     return [c for c in cols if c[:2] in ("v_", "e_", "g_", "q_")]
 
 
-def _clinical_cols(cols: list[str]) -> list[str]:
-    """Clinical (patient-level) column names (p_ prefix)."""
+def _clinical_cols(X: pd.DataFrame) -> list[str]:
+    """Clinical (type-1) columns: CORE columns with p_/m_/r_/s_/e_/q_ prefixes.
+
+    CORE = usable columns excluding schedule (n_) and sparse blocks.
+    Matches the notebook's clinical list definition.
+    """
+    keep = usable_columns(X)
+    G = feature_groups(keep)
+    CORE = [c for c in keep if c not in G["schedule"] and c not in G["sparse"]]
+    return [c for c in CORE if c.startswith(("p_", "m_", "r_", "s_", "e_", "q_"))]
+
+
+def _clinical_cols_p_only(cols: list[str]) -> list[str]:
+    """Old p_-only clinical column list (E2b variant)."""
     return [c for c in cols if c.startswith("p_")]
 
 
@@ -312,7 +324,7 @@ def run_e2(
     Evaluates the Type 1 branch through the same CV and compares against baseline.
     """
     X, y, event = _load_data()
-    clinical_cols = _clinical_cols(X.columns.tolist())
+    clinical_cols = _clinical_cols(X)
     monotone = _load_monotone_constraints()
 
     def factory():
@@ -343,6 +355,65 @@ def run_e2(
         baseline_fold_c=baseline_fold_c,
         path=path,
     )
+
+
+def run_e2b(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E2b: Routing by STUDYTYPE — Type 1 branch (p_-only clinical columns).
+
+    Same as E2 but uses the old p_-only clinical column list instead of
+    the CORE-based definition. Kept for comparison with E2.
+    """
+    X, y, event = _load_data()
+    clinical_cols = _clinical_cols_p_only(X.columns.tolist())
+    monotone = _load_monotone_constraints()
+
+    def factory():
+        return XGBCox(
+            cols=clinical_cols,
+            monotone_constraints=monotone,
+            rounds=300,
+        )
+
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_fold_c = baseline_scores["fold_c"]
+    baseline_registry_c = baseline_scores["registry_c"]
+
+    return run_experiment(
+        idea="E2b: Routing by STUDYTYPE — Type 1 branch (XGB Cox on p_-only clinical columns)",
+        change="XGB Cox on p_-only clinical columns with monotone constraints",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="robustness",
+        robust_delta_floor=-0.010,
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+
+def verify_clinical_lists(X: pd.DataFrame) -> None:
+    """Print both clinical list definitions and their diff (test equality)."""
+    core_cols = _clinical_cols(X)
+    p_only_cols = _clinical_cols_p_only(X.columns.tolist())
+    print(f"CORE-based clinical columns: {len(core_cols)}")
+    print(f"P-only clinical columns: {len(p_only_cols)}")
+    only_in_core = sorted(set(core_cols) - set(p_only_cols))
+    only_in_p_only = sorted(set(p_only_cols) - set(core_cols))
+    if only_in_core:
+        print(f"In CORE but not p-only ({len(only_in_core)}): {only_in_core}")
+    if only_in_p_only:
+        print(f"In p-only but not CORE ({len(only_in_p_only)}): {only_in_p_only}")
+    if not only_in_core and not only_in_p_only:
+        print("Lists are identical.")
 
 
 def run_baseline(
