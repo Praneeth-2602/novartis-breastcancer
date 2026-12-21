@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import RepeatedKFold
 
-from .experiment_log import accept, accept_reason, log_experiment
+from .experiment_log import ExperimentRecord, accept, accept_reason, log_experiment
 
 
 @dataclass
@@ -31,6 +31,7 @@ class FoldResult:
     registry_c: float
     trial_like_c: Optional[float] = None
     stress_c: Optional[float] = None
+    stress_shift_c: Optional[float] = None
 
 
 @dataclass
@@ -39,10 +40,13 @@ class ExperimentResult:
     change: str
     mean_registry_c: float
     se_registry_c: float
+    pooled_per_repeat_registry_c: float
     fold_results: list[FoldResult] = field(default_factory=list)
     mean_trial_like_c: Optional[float] = None
     mean_stress_c: Optional[float] = None
+    mean_stress_shift_c: Optional[float] = None
     paired_delta_mean: Optional[float] = None
+    paired_delta_se: Optional[float] = None
     wins_out_of_folds: Optional[int] = None
     runtime_sec: Optional[float] = None
     kept: bool = False
@@ -117,8 +121,11 @@ def run_experiment(
     baseline_registry_c: Optional[float] = None,
     baseline_trial_like_c: Optional[float] = None,
     baseline_stress_c: Optional[float] = None,
+    baseline_stress_shift_c: Optional[float] = None,
+    baseline_fold_c: Optional[np.ndarray] = None,
     rule: str = "performance",
     min_delta: float = 0.002,
+    robust_delta_floor: Optional[float] = None,
     path: str = "experiments/results.csv",
 ) -> ExperimentResult:
     """Run one paired 10x5-fold CV experiment and log it.
@@ -137,10 +144,22 @@ def run_experiment(
         No-arg callable returning a fresh unfitted estimator each call.
     n_repeats, n_splits : int
         RepeatedKFold configuration (default 10 repeats x 5 folds).
-    baseline_*_c : float, optional
-        Baseline scores for computing the paired delta and acceptance check.
+    baseline_registry_c : float, optional
+        Baseline mean registry C (scalar summary, kept for backwards compat).
+    baseline_trial_like_c, baseline_stress_c, baseline_stress_shift_c : float, optional
+        Baseline trial-like, stress, and stress-shift C for computing deltas.
+    baseline_fold_c : np.ndarray, optional
+        Baseline fold C-index matrix of shape (n_repeats, n_splits), loaded
+        from the frozen OOF file. When provided, per-fold paired deltas are
+        computed against the matching baseline fold (repeat, fold) instead of
+        the scalar baseline mean, and paired_delta_se is the SE of those 50
+        paired deltas.
+    rule : str
+        Acceptance rule: "performance" or "robustness".
     min_delta : float
         Minimum paired delta to accept a change.
+    robust_delta_floor : float, optional
+        Minimum paired_delta for robustness rule.
     path : str
         Experiment results CSV path (relative to project root).
 
@@ -165,6 +184,8 @@ def run_experiment(
     registry_scores: list[float] = []
     trial_like_scores: list[float] = []
     stress_scores: list[float] = []
+    stress_shift_scores: list[float] = []
+    repeat_predictions: dict[int, dict[str, list]] = {}
 
     import time
 
@@ -210,13 +231,28 @@ def run_experiment(
         stress_c = _stress_score(model, X_test, y_test, e_test)
         stress_scores.append(stress_c)
 
+        # Stress-shift test: systematic feature shift (simulating trial-population
+        # shift rather than random jitter). Do NOT move the stress perturbation
+        # after TypeRankNorm — perturbation stays on raw features.
+        stress_shift_c = _stress_shift_score(model, X_test, y_test, e_test)
+        stress_shift_scores.append(stress_shift_c)
+
+        # Collect per-repeat predictions for pooled-per-repeat C-index.
+        if repeat_idx not in repeat_predictions:
+            repeat_predictions[repeat_idx] = {"y": [], "pred": [], "e": []}
+        repeat_predictions[repeat_idx]["y"].append(y_test)
+        repeat_predictions[repeat_idx]["pred"].append(y_pred)
+        e_arr = e_test if e_test is not None else np.full_like(y_test, -1.0)
+        repeat_predictions[repeat_idx]["e"].append(e_arr)
+
         fold_results.append(
             FoldResult(
                 fold=fold,
-                repeat=repeat_idx,
+                repeat=repeat_idx // n_splits,
                 registry_c=registry_c,
                 trial_like_c=tl_c,
                 stress_c=stress_c,
+                stress_shift_c=stress_shift_c,
             )
         )
 
@@ -227,17 +263,73 @@ def run_experiment(
 
     mean_trial_like_c = float(np.nanmean(trial_like_scores)) if trial_like_scores else None
     mean_stress_c = float(np.nanmean(stress_scores)) if stress_scores else None
+    mean_stress_shift_c = float(np.nanmean(stress_shift_scores)) if stress_shift_scores else None
 
-    # Paired delta vs baseline registry C
+    # Pooled-per-repeat registry C: pool all folds within each repeat, compute
+    # C-index on the pooled data, then average across repeats.
+    pooled_per_repeat_cs = []
+    for repeat_idx in sorted(repeat_predictions):
+        data = repeat_predictions[repeat_idx]
+        y_all = np.concatenate(data["y"])
+        pred_all = np.concatenate(data["pred"])
+        e_all = np.concatenate(data["e"])
+        mask = e_all >= 0
+        if mask.any():
+            pooled_per_repeat_cs.append(c_index(y_all[mask], pred_all[mask], e_all[mask]))
+        else:
+            pooled_per_repeat_cs.append(c_index(y_all, pred_all))
+    pooled_per_repeat_registry_c = float(np.nanmean(pooled_per_repeat_cs)) if pooled_per_repeat_cs else float("nan")
+
+    # Paired delta vs baseline registry C.
+    # When baseline_fold_c is provided, compute per-repeat mean paired deltas
+    # against the matching baseline fold (repeat, fold) and report
+    # paired_delta_se = SD of the 10 repeat-means / sqrt(10).
+    # Otherwise fall back to the scalar baseline_registry_c.
     paired_delta_mean = None
-    if baseline_registry_c is not None and not np.isnan(mean_registry_c):
-        paired_delta_mean = mean_registry_c - baseline_registry_c
-
-    # Wins out of folds vs baseline (fold-level paired comparison)
+    paired_delta_se = None
     wins_out_of_folds = None
-    if baseline_registry_c is not None:
+
+    if baseline_fold_c is not None:
+        # Per-repeat mean paired deltas: experiment fold C minus baseline fold C
+        repeat_deltas: dict[int, list[float]] = {}
+        wins = 0
+        for fr in fold_results:
+            b = baseline_fold_c[fr.repeat, fr.fold]
+            if not np.isnan(b):
+                d = fr.registry_c - b
+                repeat_deltas.setdefault(fr.repeat, []).append(d)
+                if d > 0:
+                    wins += 1
+        if repeat_deltas:
+            repeat_mean_deltas = [float(np.mean(deltas)) for deltas in repeat_deltas.values()]
+            paired_delta_mean = float(np.mean(repeat_mean_deltas))
+            if len(repeat_mean_deltas) > 1:
+                paired_delta_se = float(np.std(repeat_mean_deltas, ddof=1) / np.sqrt(len(repeat_mean_deltas)))
+            else:
+                paired_delta_se = 0.0
+            wins_out_of_folds = wins
+    elif baseline_registry_c is not None:
+        if not np.isnan(mean_registry_c):
+            paired_delta_mean = mean_registry_c - baseline_registry_c
         wins = sum(1 for fr in fold_results if fr.registry_c > baseline_registry_c)
         wins_out_of_folds = wins
+
+    # Deltas for acceptance check (also logged to CSV)
+    trial_like_delta = (
+        mean_trial_like_c - baseline_trial_like_c
+        if mean_trial_like_c is not None and baseline_trial_like_c is not None
+        else None
+    )
+    stress_delta = (
+        mean_stress_c - baseline_stress_c
+        if mean_stress_c is not None and baseline_stress_c is not None
+        else None
+    )
+    stress_shift_delta = (
+        mean_stress_shift_c - baseline_stress_shift_c
+        if mean_stress_shift_c is not None and baseline_stress_shift_c is not None
+        else None
+    )
 
     kept, reject_reason = accept_reason(
         ExperimentRecord(
@@ -249,19 +341,12 @@ def run_experiment(
             rule=rule,
             paired_delta=paired_delta_mean,
             wins=wins_out_of_folds,
-            trial_like_delta=(
-                mean_trial_like_c - baseline_trial_like_c
-                if mean_trial_like_c is not None and baseline_trial_like_c is not None
-                else None
-            ),
-            stress_delta=(
-                mean_stress_c - baseline_stress_c
-                if mean_stress_c is not None and baseline_stress_c is not None
-                else None
-            ),
-            stress_shift_delta=None,
+            trial_like_delta=trial_like_delta,
+            stress_delta=stress_delta,
+            stress_shift_delta=stress_shift_delta,
         ),
         rule,
+        robust_delta_floor=robust_delta_floor,
     )
 
     result = ExperimentResult(
@@ -269,10 +354,13 @@ def run_experiment(
         change=change,
         mean_registry_c=mean_registry_c,
         se_registry_c=se_registry_c,
+        pooled_per_repeat_registry_c=pooled_per_repeat_registry_c,
         fold_results=fold_results,
         mean_trial_like_c=mean_trial_like_c,
         mean_stress_c=mean_stress_c,
+        mean_stress_shift_c=mean_stress_shift_c,
         paired_delta_mean=paired_delta_mean,
+        paired_delta_se=paired_delta_se,
         wins_out_of_folds=wins_out_of_folds,
         runtime_sec=runtime_sec,
         kept=kept,
@@ -286,9 +374,15 @@ def run_experiment(
         registry_c=mean_registry_c,
         trial_like_c=mean_trial_like_c,
         stress_c=mean_stress_c,
+        stress_shift_c=mean_stress_shift_c,
+        trial_like_delta=trial_like_delta,
+        stress_delta=stress_delta,
+        stress_shift_delta=stress_shift_delta,
         paired_delta=paired_delta_mean,
+        paired_delta_se=paired_delta_se,
         wins=wins_out_of_folds,
         runtime_s=runtime_sec,
+        robust_delta_floor=robust_delta_floor,
         path=results_path,
     )
     return result
@@ -312,6 +406,30 @@ def _stress_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
             y_pred = model.predict_proba(X_pert)[:, 1]
         else:
             y_pred = model.predict(X_pert)
+        return c_index(y_test, y_pred, e_test)
+    except Exception:
+        return None
+
+
+def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
+                        e_test: Optional[np.ndarray], shift: float = 0.1) -> Optional[float]:
+    """Stress-shift test: apply a systematic shift to continuous features.
+
+    Simulates trial-population distribution shift (registry vs trial) rather
+    than random jitter. A robust model's C-index should not collapse under
+    small systematic shifts. The perturbation stays on raw features — it is
+    NOT moved after TypeRankNorm.
+    """
+    try:
+        X_shifted = X_test.copy()
+        numeric = X_shifted.select_dtypes(include="number").columns
+        if len(numeric) == 0:
+            return None
+        X_shifted[numeric] = X_shifted[numeric] + shift
+        if hasattr(model, "predict_proba"):
+            y_pred = model.predict_proba(X_shifted)[:, 1]
+        else:
+            y_pred = model.predict(X_shifted)
         return c_index(y_test, y_pred, e_test)
     except Exception:
         return None

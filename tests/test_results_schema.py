@@ -3,10 +3,13 @@
 from pathlib import Path
 
 import csv
+import numpy as np
 import pytest
 
 from src.evaluation.experiment_log import (
     ExperimentRecord,
+    accept,
+    accept_reason,
     log_experiment,
     migrate_results_csv,
     SCHEMA_COLUMNS,
@@ -21,6 +24,7 @@ EXPECTED_COLUMNS = [
     "registry_c", "registry_c_sd", "paired_delta", "paired_delta_se",
     "wins", "n_pairs", "trial_like_c", "trial_like_delta",
     "stress_c", "stress_delta", "stress_shift_c", "stress_shift_delta",
+    "robust_delta_floor",
     "runtime_s", "kept", "reject_reason", "superseded",
 ]
 
@@ -52,7 +56,8 @@ def test_old_rows_are_superseded():
     with RESULTS_PATH.open() as fh:
         rows = list(csv.DictReader(fh))
     for row in rows:
-        assert row["superseded"] == "True", f"Row not superseded: {row['idea']}"
+        if row["idea"] in OLD_IDEAS:
+            assert row["superseded"] == "True", f"Old row not superseded: {row['idea']}"
 
 
 def test_old_ideas_preserved():
@@ -161,3 +166,75 @@ def test_experiment_record_to_row_has_all_columns():
     row = rec.to_row()
     for col in EXPECTED_COLUMNS:
         assert col in row, f"Missing field in to_row(): {col}"
+
+
+def test_kept_matches_accept_for_every_csv_row():
+    """For every row in results.csv, kept == accept(row)."""
+    migrate_results_csv()
+    with RESULTS_PATH.open() as fh:
+        rows = list(csv.DictReader(fh))
+    for row in rows:
+        if not row.get("rule"):
+            continue  # Skip pre-D3 rows without rule info
+        rec = ExperimentRecord(
+            run_id=row.get("run_id", ""),
+            timestamp=row.get("timestamp", ""),
+            phase=row.get("phase", ""),
+            idea=row.get("idea", ""),
+            description=row.get("description", ""),
+            rule=row.get("rule", ""),
+            config_hash=row.get("config_hash") or None,
+            git_hash=row.get("git_hash") or None,
+            n_repeats=int(row["n_repeats"]) if row.get("n_repeats") else 10,
+            n_folds=int(row["n_folds"]) if row.get("n_folds") else 5,
+            registry_c=float(row["registry_c"]) if row.get("registry_c") else None,
+            registry_c_sd=float(row["registry_c_sd"]) if row.get("registry_c_sd") else None,
+            paired_delta=float(row["paired_delta"]) if row.get("paired_delta") else None,
+            paired_delta_se=float(row["paired_delta_se"]) if row.get("paired_delta_se") else None,
+            wins=int(row["wins"]) if row.get("wins") else None,
+            n_pairs=int(row["n_pairs"]) if row.get("n_pairs") else None,
+            trial_like_c=float(row["trial_like_c"]) if row.get("trial_like_c") else None,
+            trial_like_delta=float(row["trial_like_delta"]) if row.get("trial_like_delta") else None,
+            stress_c=float(row["stress_c"]) if row.get("stress_c") else None,
+            stress_delta=float(row["stress_delta"]) if row.get("stress_delta") else None,
+            stress_shift_c=float(row["stress_shift_c"]) if row.get("stress_shift_c") else None,
+            stress_shift_delta=float(row["stress_shift_delta"]) if row.get("stress_shift_delta") else None,
+            robust_delta_floor=float(row["robust_delta_floor"]) if row.get("robust_delta_floor") else None,
+            runtime_s=float(row["runtime_s"]) if row.get("runtime_s") else None,
+            kept=row.get("kept", "False") == "True",
+            reject_reason=row.get("reject_reason", ""),
+            superseded=row.get("superseded", "False") == "True",
+        )
+        expected_kept, _ = accept_reason(rec, rec.rule, robust_delta_floor=rec.robust_delta_floor)
+        assert rec.kept == expected_kept, (
+            f"kept mismatch for row '{row['idea']}': "
+            f"csv kept={rec.kept}, accept() kept={expected_kept}"
+        )
+
+
+def test_baseline_vs_itself_paired_delta_zero():
+    """Comparing baseline to itself yields paired_delta == 0 and wins == 0."""
+    from src.evaluation.experiments import load_baseline_fold_c
+
+    baseline_fold_c = load_baseline_fold_c()
+    baseline_registry_c = float(np.nanmean(baseline_fold_c))
+
+    # Build a record that represents baseline compared with itself
+    rec = ExperimentRecord(
+        run_id="baseline_vs_itself",
+        timestamp="2026-12-20T00:00:00+00:00",
+        phase="D3",
+        idea="baseline vs baseline",
+        description="baseline compared with itself",
+        rule="robustness",
+        paired_delta=0.0,
+        wins=0,
+        trial_like_delta=0.0,
+        stress_delta=0.0,
+        stress_shift_delta=None,
+    )
+
+    kept, reason = accept_reason(rec, "robustness")
+    assert rec.paired_delta == 0.0, f"baseline vs itself paired_delta={rec.paired_delta}, expected 0.0"
+    assert rec.wins == 0, f"baseline vs itself wins={rec.wins}, expected 0"
+    assert kept is True, f"baseline vs itself should be kept, got {kept}: {reason}"

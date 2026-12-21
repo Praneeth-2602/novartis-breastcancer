@@ -67,7 +67,11 @@ class CoxRidge:
         self.beta: Optional[np.ndarray] = None
         self.st: Optional[dict] = None
 
-    def fit(self, X: pd.DataFrame, T, E):
+    def fit(self, X: pd.DataFrame, T, E=None, event=None):
+        if E is None and event is not None:
+            E = event
+        if E is None:
+            raise ValueError("CoxRidge.fit requires E (event)")
         X = X[self.cols] if self.cols else X
         self.st = _prep_fit(X)
         Z = _prep_apply(self.st, X)

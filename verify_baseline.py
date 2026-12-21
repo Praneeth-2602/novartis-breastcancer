@@ -71,3 +71,10 @@ print(f"rank ensemble (3 members) C {r['c'][0]:.4f} +- {r['c'][1]:.4f} | "
 best_single = max((v["c"][0], k) for k, v in RES.items() if "ensemble" not in k)
 print(f"\nBest single: {best_single[1]} C={best_single[0]:.4f}")
 print(f"Ensemble: C={RES['rank ensemble (3 members)']['c'][0]:.4f}")
+
+# --- verify gate ---
+ensemble_c = RES["rank ensemble (3 members)"]["c"][0]
+if not (0.619 <= ensemble_c <= 0.630):
+    print(f"\nVERIFY FAILED: ensemble C={ensemble_c:.4f} outside [0.619, 0.630]")
+    sys.exit(1)
+print(f"\nVERIFY PASSED: ensemble C={ensemble_c:.4f} in [0.619, 0.630]")

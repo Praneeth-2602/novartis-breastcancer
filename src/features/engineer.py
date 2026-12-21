@@ -167,6 +167,65 @@ class TypeRankNorm:
         return self.transform(X, studytype)
 
 
+class RankNormModel:
+    """Wrap a survival model with TypeRankNorm preprocessing inside CV folds.
+
+    Fit: fit TypeRankNorm on X_train (using STUDYTYPE column for grouping),
+         transform X_train, drop STUDYTYPE, fit base model.
+    Predict: transform X with TypeRankNorm, drop STUDYTYPE, predict with base model.
+
+    STUDYTYPE is used only for grouping in TypeRankNorm and is never
+    passed to the base model as a feature. If X has no STUDYTYPE column,
+    the base model is fit directly without rank normalization.
+    """
+
+    def __init__(self, model_factory, rank_cols=None, **trn_kw):
+        self.model_factory = model_factory
+        self.rank_cols = rank_cols  # None = all eligible numeric columns
+        self.trn_kw = trn_kw
+        self.trn: Optional[TypeRankNorm] = None
+        self.model = None
+
+    def fit(self, X, T, E=None, event=None):
+        if E is None and event is not None:
+            E = event
+        if E is None:
+            raise ValueError("RankNormModel.fit requires E (event)")
+        if "STUDYTYPE" not in X.columns:
+            self.model = self.model_factory().fit(X, T, E)
+            return self
+        studytype = X["STUDYTYPE"]
+        self.trn = TypeRankNorm(**self.trn_kw)
+        self.trn.fit(X, studytype)
+
+        Xt = X.copy()
+        if self.rank_cols is not None:
+            cols = [c for c in self.rank_cols if c in self.trn._continuous_cols]
+            self.trn._continuous_cols = cols
+
+        Xt = self.trn.transform(Xt, studytype)
+        if "STUDYTYPE" in Xt.columns:
+            Xt = Xt.drop(columns=["STUDYTYPE"])
+
+        self.model = self.model_factory().fit(Xt, T, E)
+        return self
+
+    def predict(self, X):
+        if self.model is None:
+            raise ValueError("Model not fitted")
+        if self.trn is None or "STUDYTYPE" not in X.columns:
+            return self.model.predict(X)
+        studytype = X["STUDYTYPE"]
+        Xt = X.copy()
+        if self.rank_cols is not None:
+            cols = [c for c in self.rank_cols if c in self.trn._continuous_cols]
+            self.trn._continuous_cols = cols
+        Xt = self.trn.transform(Xt, studytype)
+        if "STUDYTYPE" in Xt.columns:
+            Xt = Xt.drop(columns=["STUDYTYPE"])
+        return self.model.predict(Xt)
+
+
 def prior_therapy_features(df: pd.DataFrame) -> pd.DataFrame:
     """Candidate features from HR+/HER2- literature on prior systemic therapy.
 

@@ -1,9 +1,10 @@
-.PHONY: help cv train blend submit test clean
+.PHONY: help cv train blend submit test verify clean
 
 PYTHON ?= python
 NOTEBOOK_DIR := notebooks
 SRC_DIR := src
 EXPERIMENTS := experiments
+TESTS_DIR := tests
 
 help:
 	@echo "Novartis Breast Cancer Progression"
@@ -30,6 +31,9 @@ submit:
 
 test:
 	$(PYTHON) -m pytest $(TESTS_DIR) -v
+
+verify:
+	$(PYTHON) verify_baseline.py
 
 clean:
 	rm -rf $(EXPERIMENTS)/runs/* outputs/predictions/* outputs/submissions/*

@@ -1,0 +1,35 @@
+# Monotone constraints for Type 1 branch (XGB Cox on clinical columns only).
+# E2 experiment — rule: robustness with paired_delta >= -0.010.
+#
+# Each entry lists a feature, direction, and one-line clinical justification.
+# Direction: +1 = higher feature value raises hazard, -1 = higher feature value lowers hazard.
+# Columns marked `unverified` have uncertain clinical meaning and are EXCLUDED from the model.
+#
+# FLAG FOR HUMAN REVIEW: verify each column name maps to an actual feature column
+# and that each clinical direction is appropriate for this population.
+
+constraints:
+  # Well-established directions (included in model):
+  - feature: p_nmeta
+    direction: +1
+    justification: "More metastatic sites raises hazard"
+  - feature: p_grade
+    direction: +1
+    justification: "Higher histological grade raises hazard"
+  - feature: e_ECOG_last
+    direction: +1
+    justification: "Worse last ECOG performance status raises hazard"
+
+  # Unverified — excluded from the model:
+  - feature: m_n
+    direction: unverified
+    justification: "Number of prior treatment lines; effect direction uncertain"
+  - feature: p_age
+    direction: unverified
+    justification: "Age effect on hazard direction uncertain in this population"
+
+  # Not available as a feature column — excluded:
+  # - feature: prior_endocrine_duration
+  #   direction: -1
+  #   justification: "Shorter prior endocrine duration raises hazard"
+  #   status: column not present in feature set

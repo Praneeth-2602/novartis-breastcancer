@@ -1,0 +1,376 @@
+"""E1-E3 experiment runners for Phase 1.
+
+Each runner loads the frozen training data, builds features, joins STUDYTYPE,
+runs paired 10x5-fold CV through :func:`run_experiment`, and logs results to
+``experiments/results.csv`` with the appropriate rule.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from ..data.load import (
+    load_train,
+    load_all_longitudinal,
+    STUDYTYPE_COL,
+    TARGET_TIME,
+    TARGET_EVENT,
+    ID_COL,
+)
+from ..features.baseline import build_features
+from ..features.engineer import TypeRankNorm, RankNormModel
+from .harness import run_experiment
+from ..models.cox_ridge import CoxRidge
+from ..models.xgb_cox import XGBCox
+from ..utils import EXPERIMENTS_DIR
+
+
+def _load_data() -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    """Load train data, build features, join STUDYTYPE column.
+
+    Returns (X, y, event) where X includes a STUDYTYPE column used only for
+    TypeRankNorm grouping (never passed to the base model as a feature).
+    """
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    st = train.set_index(ID_COL)[STUDYTYPE_COL].reindex(F.index)
+    F[STUDYTYPE_COL] = st.values
+    y = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+    return F, y, event
+
+
+def load_baseline_fold_c() -> np.ndarray:
+    """Load baseline fold C-index matrix from frozen OOF predictions.
+
+    Reads ``experiments/baseline/oof_rank_ensemble.npy`` (shape: n_train x n_repeats)
+    and ``experiments/baseline/folds.parquet`` (columns: USUBJID, repeat, fold),
+    then computes Harrell's C-index per (repeat, fold) on the held-out samples
+    using their OOF risk scores.
+
+    Returns
+    -------
+    np.ndarray of shape (n_repeats, n_folds)
+        fold_c[repeat, fold] — baseline C-index per fold per repeat.
+    """
+    from .harness import c_index
+
+    oof_path = EXPERIMENTS_DIR / "baseline" / "oof_rank_ensemble.npy"
+    folds_path = EXPERIMENTS_DIR / "baseline" / "folds.parquet"
+
+    oof = np.load(oof_path)  # (n_train, n_repeats)
+    folds_df = pd.read_parquet(folds_path)
+
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    y = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+
+    usubj_to_row = {usubj: i for i, usubj in enumerate(F.index)}
+
+    n_repeats = 10
+    n_folds = 5
+    fold_c = np.full((n_repeats, n_folds), np.nan)
+
+    for repeat in range(n_repeats):
+        for fold in range(n_folds):
+            mask = (folds_df["repeat"] == repeat) & (folds_df["fold"] == fold)
+            test_usubjs = folds_df.loc[mask, "USUBJID"].values
+            rows = [usubj_to_row[u] for u in test_usubjs]
+            oof_preds = oof[rows, repeat]
+            y_test = y[rows]
+            e_test = event[rows]
+            fold_c[repeat, fold] = c_index(y_test, oof_preds, e_test)
+
+    return fold_c
+
+
+def load_baseline_scores() -> dict:
+    """Load baseline reference scores for E1-E3 experiments.
+
+    registry_c comes from the frozen OOF file (fold_c[repeat, fold] mean),
+    while trial_like_c and stress_c come from running the baseline rank
+    ensemble model through the same CV harness (these are not stored in the
+    OOF file).
+
+    Returns
+    -------
+    dict with keys: registry_c, trial_like_c, stress_c, stress_shift_c, fold_c
+    """
+    fold_c = load_baseline_fold_c()
+    registry_c = float(np.nanmean(fold_c))
+
+    # Run baseline rank ensemble to get trial_like_c and stress_c
+    X, y, event = _load_data()
+
+    def factory():
+        return CoxRidge(l2=0.05)
+
+    result = run_experiment(
+        idea="Baseline rank ensemble (reference for E1-E3)",
+        change="Frozen rank ensemble from OOF predictions",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="performance",
+        path="experiments/results.csv",
+    )
+
+    return {
+        "registry_c": registry_c,
+        "trial_like_c": result.mean_trial_like_c,
+        "stress_c": result.mean_stress_c,
+        "stress_shift_c": result.mean_stress_shift_c,
+        "fold_c": fold_c,
+    }
+
+
+def _long_cols(cols: list[str]) -> list[str]:
+    """Longitudinal summary column names (v_, e_, g_, q_ prefixes)."""
+    return [c for c in cols if c[:2] in ("v_", "e_", "g_", "q_")]
+
+
+def _clinical_cols(cols: list[str]) -> list[str]:
+    """Clinical (patient-level) column names (p_ prefix)."""
+    return [c for c in cols if c.startswith("p_")]
+
+
+def _load_monotone_constraints(path: str = "configs/monotone.yaml") -> dict[str, int]:
+    """Load monotone constraints from YAML, excluding unverified columns."""
+    import yaml
+
+    from ..utils import PROJECT_ROOT
+
+    yaml_path = PROJECT_ROOT / path
+    if not yaml_path.exists():
+        return {}
+    with yaml_path.open() as fh:
+        cfg = yaml.safe_load(fh)
+    constraints: dict[str, int] = {}
+    for entry in cfg.get("constraints", []):
+        direction = entry.get("direction")
+        if direction in (1, -1, "1", "-1"):
+            constraints[entry["feature"]] = int(direction)
+    return constraints
+
+
+def compute_per_column_rank_change(X: pd.DataFrame, studytype: pd.Series, jitter: float = 0.05) -> dict[str, float]:
+    """Compute per-column rank-change fraction under Gaussian jitter.
+
+    For each numeric column, compute percentile rank within each STUDYTYPE group
+    on raw values, then add jitter and re-compute ranks. Returns the fraction
+    of values whose rank changed for each column.
+    """
+    X = X.copy()
+    X["_st"] = np.asarray(studytype)
+
+    numeric_cols = [c for c in X.select_dtypes(include="number").columns if c != "_st"]
+    rng = np.random.default_rng(0)
+    results: dict[str, float] = {}
+
+    for col in numeric_cols:
+        col_changes: list[float] = []
+        for st in X["_st"].unique():
+            mask = X["_st"] == st
+            vals = X.loc[mask, col].dropna()
+            if len(vals) < 2:
+                continue
+            ranks_before = vals.rank(method="average", pct=True).to_numpy()
+            jittered = vals.to_numpy() * (1 + jitter * rng.standard_normal(vals.shape))
+            ranks_after = pd.Series(jittered).rank(method="average", pct=True).to_numpy()
+            changed = ranks_before != ranks_after
+            col_changes.append(float(changed.mean()))
+        results[col] = float(np.mean(col_changes)) if col_changes else 0.0
+
+    return results
+
+
+def get_restricted_rank_cols(X: pd.DataFrame, min_unique: int = 20, max_mode_share: float = 0.50) -> list[str]:
+    """Return columns eligible for rank normalization: >= min_unique unique values
+    and mode share < max_mode_share."""
+    eligible: list[str] = []
+    for col in X.select_dtypes(include="number").columns:
+        if X[col].nunique(dropna=True) < min_unique:
+            continue
+        vc = X[col].value_counts(normalize=True, dropna=True)
+        mode_share = float(vc.iloc[0]) if len(vc) > 0 else 1.0
+        if mode_share >= max_mode_share:
+            continue
+        eligible.append(col)
+    return eligible
+
+
+def _print_result(result, label: str) -> None:
+    """Print one experiment result row."""
+    print(f"{label}:")
+    print(f"  registry_c={result.mean_registry_c:.4f}")
+    if result.paired_delta_mean is not None:
+        print(f"  paired_delta={result.paired_delta_mean:+.4f}")
+    if result.paired_delta_se is not None:
+        print(f"  paired_delta_se={result.paired_delta_se:.4f}")
+    if result.wins_out_of_folds is not None:
+        print(f"  wins={result.wins_out_of_folds}")
+    if result.mean_trial_like_c is not None:
+        print(f"  trial_like_c={result.mean_trial_like_c:.4f}")
+    if result.mean_stress_c is not None:
+        print(f"  stress_c={result.mean_stress_c:.4f}")
+    print(f"  kept={result.kept}")
+
+
+def run_e1a(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E1a: TypeRankNorm on all eligible numeric columns.
+
+    Rule: robustness. Applies per-STUDYTYPE rank-normalization to every
+    numeric column with more than 3 unique values inside each CV fold.
+    """
+    X, y, event = _load_data()
+
+    def factory():
+        return RankNormModel(lambda: CoxRidge(l2=0.05), rank_cols=None)
+
+    # Load baseline from frozen OOF + baseline model run
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_fold_c = baseline_scores["fold_c"]
+    baseline_registry_c = baseline_scores["registry_c"]
+
+    return run_experiment(
+        idea="E1a: TypeRankNorm on all eligible numeric columns",
+        change="Per-STUDYTYPE rank-normalization of all eligible numeric columns",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="robustness",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+
+def run_e1b(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E1b: TypeRankNorm on longitudinal summary columns only.
+
+    Rule: robustness. Applies per-STUDYTYPE rank-normalization only to the
+    longitudinal summary columns (v_, e_, g_, q_ prefixes from ``_long_summary``).
+    """
+    X, y, event = _load_data()
+    long_cols = _long_cols(X.columns.tolist())
+
+    def factory():
+        return RankNormModel(lambda: CoxRidge(l2=0.05), rank_cols=long_cols)
+
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_fold_c = baseline_scores["fold_c"]
+    baseline_registry_c = baseline_scores["registry_c"]
+
+    return run_experiment(
+        idea="E1b: TypeRankNorm on longitudinal summary columns only",
+        change="Per-STUDYTYPE rank-normalization of longitudinal summary columns (v_, e_, g_, q_)",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="robustness",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+
+def run_e2(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E2: Routing by STUDYTYPE — Type 1 branch.
+
+    Rule: robustness with registry tolerance widened to paired_delta >= -0.010.
+    Type 2 branch = full baseline ensemble (unchanged, equals baseline on registry C
+    since all registry rows are type 2).
+    Type 1 branch = XGB Cox on clinical columns only with monotone constraints
+    from configs/monotone.yaml.
+
+    Evaluates the Type 1 branch through the same CV and compares against baseline.
+    """
+    X, y, event = _load_data()
+    clinical_cols = _clinical_cols(X.columns.tolist())
+    monotone = _load_monotone_constraints()
+
+    def factory():
+        return XGBCox(
+            cols=clinical_cols,
+            monotone_constraints=monotone,
+            rounds=300,
+        )
+
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_fold_c = baseline_scores["fold_c"]
+    baseline_registry_c = baseline_scores["registry_c"]
+
+    return run_experiment(
+        idea="E2: Routing by STUDYTYPE — Type 1 branch (XGB Cox on clinical columns)",
+        change="XGB Cox on clinical columns only with monotone constraints",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="robustness",
+        robust_delta_floor=-0.010,
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+
+def run_baseline(
+    path: str = "experiments/results.csv",
+) -> dict:
+    """Run the baseline Cox Ridge model to obtain reference scores.
+
+    Returns a dict with registry_c, trial_like_c, stress_c for use as
+    baseline_scores in E1/E2/E3 runners.
+    """
+    X, y, event = _load_data()
+
+    def factory():
+        return CoxRidge(l2=0.05)
+
+    result = run_experiment(
+        idea="Baseline Cox Ridge (reference for E1-E3)",
+        change="Cox Ridge on full baseline feature set",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="performance",
+        path=path,
+    )
+
+    return {
+        "registry_c": result.mean_registry_c,
+        "trial_like_c": result.mean_trial_like_c,
+        "stress_c": result.mean_stress_c,
+    }

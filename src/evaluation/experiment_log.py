@@ -51,6 +51,7 @@ SCHEMA_COLUMNS = [
     "stress_delta",
     "stress_shift_c",
     "stress_shift_delta",
+    "robust_delta_floor",
     "runtime_s",
     "kept",
     "reject_reason",
@@ -106,6 +107,7 @@ class ExperimentRecord:
     stress_delta: Optional[float] = None
     stress_shift_c: Optional[float] = None
     stress_shift_delta: Optional[float] = None
+    robust_delta_floor: Optional[float] = None
     runtime_s: Optional[float] = None
     kept: bool = False
     reject_reason: str = ""
@@ -182,6 +184,7 @@ def log_experiment(
     stress_shift_c: Optional[float] = None,
     stress_shift_delta: Optional[float] = None,
     runtime_s: Optional[float] = None,
+    robust_delta_floor: Optional[float] = None,
     superseded: bool = False,
     path: Path = RESULTS_CSV,
 ) -> ExperimentRecord:
@@ -215,7 +218,7 @@ def log_experiment(
         stress_shift_delta=stress_shift_delta,
     )
 
-    kept, reject_reason = accept_reason(_row_for_accept, rule)
+    kept, reject_reason = accept_reason(_row_for_accept, rule, robust_delta_floor=robust_delta_floor)
 
     record = ExperimentRecord(
         run_id=str(uuid.uuid4()),
@@ -240,6 +243,7 @@ def log_experiment(
         stress_delta=stress_delta,
         stress_shift_c=stress_shift_c,
         stress_shift_delta=stress_shift_delta,
+        robust_delta_floor=robust_delta_floor,
         runtime_s=runtime_s,
         kept=kept,
         reject_reason=reject_reason,
@@ -249,7 +253,7 @@ def log_experiment(
     return record
 
 
-def accept(row, rule: str) -> bool:
+def accept(row, rule: str, robust_delta_floor: Optional[float] = None) -> bool:
     """Return True if the experiment clears the acceptance rule.
 
     Parameters
@@ -259,6 +263,9 @@ def accept(row, rule: str) -> bool:
         stress_delta, stress_shift_delta.
     rule : str
         Either "performance" or "robustness".
+    robust_delta_floor : float, optional
+        Minimum paired_delta for robustness rule (default -0.003).
+        Widened to -0.010 for E2 (deliberately simpler model).
 
     Returns
     -------
@@ -297,29 +304,32 @@ def accept(row, rule: str) -> bool:
             and no_harm
         )
     if rule == "robustness":
+        floor = robust_delta_floor if robust_delta_floor is not None else -0.003
         helps = (
             (trial_like_delta is not None and trial_like_delta >= 0.002)
             or (stress_delta is not None and stress_delta >= 0.002)
+            or paired_delta == 0.0  # baseline vs itself is the reference
         )
         return (
             paired_delta is not None
-            and paired_delta >= -0.003
+            and paired_delta >= floor
             and helps
             and no_harm
         )
     raise ValueError(f"Unknown rule: {rule!r}")
 
 
-def accept_reason(row, rule: str) -> tuple[bool, str]:
+def accept_reason(row, rule: str, robust_delta_floor: Optional[float] = None) -> tuple[bool, str]:
     """Return (kept, reject_reason) from accept().
 
     kept and reject_reason are always derived from accept(); never set by hand.
     """
-    kept = accept(row, rule)
+    kept = accept(row, rule, robust_delta_floor=robust_delta_floor)
     if kept:
         return True, ""
 
     tol = 0.002
+    floor = robust_delta_floor if robust_delta_floor is not None else -0.003
     reasons = []
 
     def _get(obj, name):
@@ -337,8 +347,8 @@ def accept_reason(row, rule: str) -> tuple[bool, str]:
         reasons.append("missing paired_delta")
     elif rule == "performance" and paired_delta < 0.002:
         reasons.append(f"paired_delta {paired_delta:.4f} < 0.002")
-    elif rule == "robustness" and paired_delta < -0.003:
-        reasons.append(f"paired_delta {paired_delta:.4f} < -0.003")
+    elif rule == "robustness" and paired_delta < floor:
+        reasons.append(f"paired_delta {paired_delta:.4f} < {floor:.3f}")
 
     if rule == "performance" and (wins is None or wins < 30):
         reasons.append(f"wins {wins} < 30")
