@@ -77,7 +77,7 @@ def _current_git_hash() -> Optional[str]:
     """Return the current git commit hash, or None if unavailable."""
     try:
         return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True, cwd=str(RESULTS_CSV.parent.parent.parent)
+            ["git", "rev-parse", "HEAD"], text=True, cwd=str(RESULTS_CSV.parent.parent)
         ).strip()
     except Exception:
         return None

@@ -24,6 +24,14 @@ from sklearn.model_selection import RepeatedKFold
 from .experiment_log import ExperimentRecord, accept, accept_reason, log_experiment
 
 
+def _config_hash(idea: str, change: str, rule: str,
+                 robust_delta_floor: Optional[float] = None) -> str:
+    """Stable hash of the experiment configuration for reproducibility."""
+    import hashlib
+    cfg = f"{idea}|{change}|{rule}|{robust_delta_floor}"
+    return hashlib.sha256(cfg.encode()).hexdigest()[:16]
+
+
 @dataclass
 class FoldResult:
     fold: int
@@ -48,6 +56,10 @@ class ExperimentResult:
     paired_delta_mean: Optional[float] = None
     paired_delta_se: Optional[float] = None
     wins_out_of_folds: Optional[int] = None
+    n_pairs: Optional[int] = None
+    registry_c_sd: Optional[float] = None
+    mean_spearman_clean_shifted: Optional[float] = None
+    mean_cols_used: Optional[float] = None
     runtime_sec: Optional[float] = None
     kept: bool = False
 
@@ -126,6 +138,7 @@ def run_experiment(
     rule: str = "performance",
     min_delta: float = 0.002,
     robust_delta_floor: Optional[float] = None,
+    check_cols: bool = False,
     path: str = "experiments/results.csv",
 ) -> ExperimentResult:
     """Run one paired 10x5-fold CV experiment and log it.
@@ -185,6 +198,8 @@ def run_experiment(
     trial_like_scores: list[float] = []
     stress_scores: list[float] = []
     stress_shift_scores: list[float] = []
+    spearman_scores: list[float] = []
+    cols_used_scores: list[float] = []
     repeat_predictions: dict[int, dict[str, list]] = {}
 
     import time
@@ -202,8 +217,8 @@ def run_experiment(
         model = model_factory()
         fit_params = {}
         if e_train is not None and hasattr(model, "fit"):
-            # Survival-style estimators often accept event via fit params
-            fit_params = {"event": e_train}
+            # Survival-style estimators in this project accept E via fit params
+            fit_params = {"E": e_train}
         try:
             model.fit(X_train, y_train, **fit_params)
         except TypeError:
@@ -234,8 +249,12 @@ def run_experiment(
         # Stress-shift test: systematic feature shift (simulating trial-population
         # shift rather than random jitter). Do NOT move the stress perturbation
         # after TypeRankNorm — perturbation stays on raw features.
-        stress_shift_c = _stress_shift_score(model, X_test, y_test, e_test)
+        stress_shift_c, spearman_rho, n_cols_used = _stress_shift_score(
+            model, X_test, y_test, e_test, check_cols=check_cols
+        )
         stress_shift_scores.append(stress_shift_c)
+        spearman_scores.append(spearman_rho)
+        cols_used_scores.append(n_cols_used)
 
         # Collect per-repeat predictions for pooled-per-repeat C-index.
         if repeat_idx not in repeat_predictions:
@@ -260,10 +279,21 @@ def run_experiment(
 
     mean_registry_c = float(np.nanmean(registry_scores)) if registry_scores else float("nan")
     se_registry_c = float(np.nanstd(registry_scores, ddof=1) / np.sqrt(len(registry_scores))) if len(registry_scores) > 1 else float("nan")
+    registry_c_sd = float(np.nanstd(registry_scores, ddof=1)) if len(registry_scores) > 1 else float("nan")
 
     mean_trial_like_c = float(np.nanmean(trial_like_scores)) if trial_like_scores else None
     mean_stress_c = float(np.nanmean(stress_scores)) if stress_scores else None
     mean_stress_shift_c = float(np.nanmean(stress_shift_scores)) if stress_shift_scores else None
+    mean_spearman = None
+    if spearman_scores:
+        valid = [v for v in spearman_scores if v is not None]
+        if valid:
+            mean_spearman = float(np.nanmean(valid))
+    mean_cols_used = None
+    if cols_used_scores:
+        valid = [v for v in cols_used_scores if v is not None]
+        if valid:
+            mean_cols_used = float(np.nanmean(valid))
 
     # Pooled-per-repeat registry C: pool all folds within each repeat, compute
     # C-index on the pooled data, then average across repeats.
@@ -362,6 +392,10 @@ def run_experiment(
         paired_delta_mean=paired_delta_mean,
         paired_delta_se=paired_delta_se,
         wins_out_of_folds=wins_out_of_folds,
+        n_pairs=len(fold_results),
+        registry_c_sd=registry_c_sd,
+        mean_spearman_clean_shifted=mean_spearman,
+        mean_cols_used=mean_cols_used,
         runtime_sec=runtime_sec,
         kept=kept,
     )
@@ -371,16 +405,21 @@ def run_experiment(
         phase="D3",
         description=change,
         rule=rule,
+        config_hash=_config_hash(idea, change, rule, robust_delta_floor),
+        n_repeats=n_repeats,
+        n_folds=n_splits,
         registry_c=mean_registry_c,
-        trial_like_c=mean_trial_like_c,
-        stress_c=mean_stress_c,
-        stress_shift_c=mean_stress_shift_c,
-        trial_like_delta=trial_like_delta,
-        stress_delta=stress_delta,
-        stress_shift_delta=stress_shift_delta,
+        registry_c_sd=registry_c_sd,
         paired_delta=paired_delta_mean,
         paired_delta_se=paired_delta_se,
         wins=wins_out_of_folds,
+        n_pairs=len(fold_results),
+        trial_like_c=mean_trial_like_c,
+        trial_like_delta=trial_like_delta,
+        stress_c=mean_stress_c,
+        stress_delta=stress_delta,
+        stress_shift_c=mean_stress_shift_c,
+        stress_shift_delta=stress_shift_delta,
         runtime_s=runtime_sec,
         robust_delta_floor=robust_delta_floor,
         path=results_path,
@@ -412,24 +451,68 @@ def _stress_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
 
 
 def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
-                        e_test: Optional[np.ndarray], shift: float = 0.1) -> Optional[float]:
+                        e_test: Optional[np.ndarray], shift: float = 0.1,
+                        check_cols: bool = False) -> tuple[float, Optional[float], Optional[float]]:
     """Stress-shift test: apply a systematic shift to continuous features.
 
     Simulates trial-population distribution shift (registry vs trial) rather
     than random jitter. A robust model's C-index should not collapse under
     small systematic shifts. The perturbation stays on raw features — it is
     NOT moved after TypeRankNorm.
+
+    Returns
+    -------
+    stress_shift_c : float
+        C-index on shifted features.
+    spearman_rho : float or None
+        Spearman correlation between clean and shifted predictions.
+    n_cols_used : float or None
+        Number of shifted columns whose individual shift changes predictions.
+        Only computed when check_cols=True (expensive: one predict per column).
     """
+    from scipy.stats import spearmanr
+
     try:
         X_shifted = X_test.copy()
         numeric = X_shifted.select_dtypes(include="number").columns
         if len(numeric) == 0:
-            return None
+            return None, None, None
+
+        # Clean predictions
+        if hasattr(model, "predict_proba"):
+            y_clean = model.predict_proba(X_test)[:, 1]
+        else:
+            y_clean = model.predict(X_test)
+
+        # Shifted predictions (all numeric columns shifted)
         X_shifted[numeric] = X_shifted[numeric] + shift
         if hasattr(model, "predict_proba"):
-            y_pred = model.predict_proba(X_shifted)[:, 1]
+            y_shifted = model.predict_proba(X_shifted)[:, 1]
         else:
-            y_pred = model.predict(X_shifted)
-        return c_index(y_test, y_pred, e_test)
+            y_shifted = model.predict(X_shifted)
+
+        stress_shift_c = c_index(y_test, y_shifted, e_test)
+
+        # Spearman between clean and shifted predictions
+        if len(y_clean) > 1 and np.std(y_clean) > 0 and np.std(y_shifted) > 0:
+            spearman_rho = float(spearmanr(y_clean, y_shifted).statistic)
+        else:
+            spearman_rho = None
+
+        # Count columns the model actually uses (expensive: one predict per column)
+        n_cols_used = None
+        if check_cols:
+            n_cols_used = 0
+            for col in numeric:
+                X_col_shifted = X_test.copy()
+                X_col_shifted[col] = X_col_shifted[col] + shift
+                if hasattr(model, "predict_proba"):
+                    y_col_shifted = model.predict_proba(X_col_shifted)[:, 1]
+                else:
+                    y_col_shifted = model.predict(X_col_shifted)
+                if not np.allclose(y_clean, y_col_shifted, atol=1e-6):
+                    n_cols_used += 1
+
+        return stress_shift_c, spearman_rho, float(n_cols_used) if n_cols_used is not None else None
     except Exception:
-        return None
+        return None, None, None

@@ -22,10 +22,14 @@ from ..data.load import (
 )
 from ..features.baseline import build_features, usable_columns, feature_groups
 from ..features.engineer import TypeRankNorm, RankNormModel
-from .harness import run_experiment
 from ..models.cox_ridge import CoxRidge
 from ..models.xgb_cox import XGBCox
+from ..models.martingale import ETMart
+from ..models.ensemble import RankEnsemble, rank01
+from .harness import run_experiment
 from ..utils import EXPERIMENTS_DIR
+import hashlib
+import json
 
 
 def _load_data() -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
@@ -90,45 +94,96 @@ def load_baseline_fold_c() -> np.ndarray:
     return fold_c
 
 
-def load_baseline_scores() -> dict:
-    """Load baseline reference scores for E1-E3 experiments.
+_ENSEMBLE_BASELINE_CACHE: Optional[dict] = None
+_ENSEMBLE_BASELINE_PATH = EXPERIMENTS_DIR / "baseline" / "ensemble_scores.json"
 
-    registry_c comes from the frozen OOF file (fold_c[repeat, fold] mean),
-    while trial_like_c and stress_c come from running the baseline rank
-    ensemble model through the same CV harness (these are not stored in the
-    OOF file).
 
-    Returns
-    -------
-    dict with keys: registry_c, trial_like_c, stress_c, stress_shift_c, fold_c
+def _compute_ensemble_baseline_scores() -> dict:
+    """Compute the frozen ensemble's trial_like_c, stress_c, stress_shift_c once.
+
+    Runs RankEnsemble (CoxRidge + XGBCox + ETMart, rank-averaged) through the
+    same paired 10x5-fold CV harness, re-predicting with the same perturbations
+    and seeds (jitter seed 0 for stress; shift 0.1 for stress-shift). Stores
+    the reference scores in experiments/baseline/ensemble_scores.json so every
+    experiment uses identical baseline deltas.
     """
+    global _ENSEMBLE_BASELINE_CACHE
+    if _ENSEMBLE_BASELINE_CACHE is not None:
+        return _ENSEMBLE_BASELINE_CACHE
+
+    # Try loading from disk first
+    if _ENSEMBLE_BASELINE_PATH.exists():
+        with _ENSEMBLE_BASELINE_PATH.open() as fh:
+            data = json.load(fh)
+        _ENSEMBLE_BASELINE_CACHE = data
+        return data
+
     fold_c = load_baseline_fold_c()
     registry_c = float(np.nanmean(fold_c))
 
-    # Run baseline rank ensemble to get trial_like_c and stress_c
     X, y, event = _load_data()
 
     def factory():
-        return CoxRidge(l2=0.05)
+        return RankEnsemble([
+            lambda: CoxRidge(l2=0.05),
+            lambda: XGBCox(),
+            lambda: ETMart(),
+        ])
 
     result = run_experiment(
-        idea="Baseline rank ensemble (reference for E1-E3)",
-        change="Frozen rank ensemble from OOF predictions",
+        idea="Ensemble baseline (reference for E1-E3)",
+        change="Rank-averaged CoxRidge + XGBCox + ETMart on full feature set",
         X=X,
         y=y,
         event=event,
         model_factory=factory,
         rule="performance",
+        check_cols=False,
         path="experiments/results.csv",
     )
 
-    return {
+    data = {
         "registry_c": registry_c,
+        "registry_c_sd": float(np.nanstd([fr.registry_c for fr in result.fold_results], ddof=1)) if result.fold_results else None,
         "trial_like_c": result.mean_trial_like_c,
         "stress_c": result.mean_stress_c,
         "stress_shift_c": result.mean_stress_shift_c,
-        "fold_c": fold_c,
+        "spearman_clean_shifted": result.mean_spearman_clean_shifted,
+        "cols_used": result.mean_cols_used,
+        "n_pairs": len(result.fold_results),
+        "fold_c": fold_c.tolist(),
+        "config_hash": _config_hash(
+            "Ensemble baseline (reference for E1-E3)",
+            "Rank-averaged CoxRidge + XGBCox + ETMart on full feature set",
+            "performance",
+        ),
     }
+    _ENSEMBLE_BASELINE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _ENSEMBLE_BASELINE_PATH.open("w") as fh:
+        json.dump(data, fh, indent=2)
+
+    _ENSEMBLE_BASELINE_CACHE = data
+    return data
+
+
+def _config_hash(idea: str, change: str, rule: str,
+                 robust_delta_floor: Optional[float] = None) -> str:
+    """Stable hash of the experiment configuration for reproducibility."""
+    cfg = f"{idea}|{change}|{rule}|{robust_delta_floor}"
+    return hashlib.sha256(cfg.encode()).hexdigest()[:16]
+
+
+def load_baseline_scores() -> dict:
+    """Load baseline reference scores for E1-E3 experiments.
+
+    Uses the frozen ensemble's trial_like_c, stress_c, stress_shift_c computed
+    once and stored in experiments/baseline/ensemble_scores.json. The CoxRidge
+    reference is removed — all deltas are now vs the rank-averaged ensemble.
+    """
+    data = _compute_ensemble_baseline_scores()
+    if "fold_c" in data and not isinstance(data["fold_c"], np.ndarray):
+        data["fold_c"] = np.array(data["fold_c"])
+    return data
 
 
 def _long_cols(cols: list[str]) -> list[str]:
@@ -151,6 +206,69 @@ def _clinical_cols(X: pd.DataFrame) -> list[str]:
 def _clinical_cols_p_only(cols: list[str]) -> list[str]:
     """Old p_-only clinical column list (E2b variant)."""
     return [c for c in cols if c.startswith("p_")]
+
+
+class TypeRankNormEnsemble:
+    """Wrap RankEnsemble with TypeRankNorm preprocessing inside CV folds.
+
+    Fit: fit TypeRankNorm on X_train (using STUDYTYPE column for grouping),
+         transform X_train, drop STUDYTYPE, fit each member.
+    Predict: transform X with TypeRankNorm, drop STUDYTYPE,
+             predict with each member, rank-average.
+
+    STUDYTYPE is used only for grouping in TypeRankNorm and is never
+    passed to the base models as a feature.
+    """
+
+    def __init__(self, member_factories: list, rank_cols=None, **trn_kw):
+        self.member_factories = member_factories
+        self.rank_cols = rank_cols  # None = all eligible numeric columns
+        self.trn_kw = trn_kw
+        self.trn: Optional[TypeRankNorm] = None
+        self.members: list = []
+
+    def fit(self, X, T, E=None, event=None):
+        if E is None and event is not None:
+            E = event
+        if E is None:
+            raise ValueError("TypeRankNormEnsemble.fit requires E (event)")
+        if "STUDYTYPE" not in X.columns:
+            self.members = [f().fit(X, T, E) for f in self.member_factories]
+            return self
+        studytype = X["STUDYTYPE"]
+        self.trn = TypeRankNorm(**self.trn_kw)
+        self.trn.fit(X, studytype)
+
+        Xt = X.copy()
+        if self.rank_cols is not None:
+            cols = [c for c in self.rank_cols if c in self.trn._continuous_cols]
+            self.trn._continuous_cols = cols
+
+        Xt = self.trn.transform(Xt, studytype)
+        if "STUDYTYPE" in Xt.columns:
+            Xt = Xt.drop(columns=["STUDYTYPE"])
+
+        self.members = [f().fit(Xt, T, E) for f in self.member_factories]
+        return self
+
+    def predict(self, X):
+        if not self.members:
+            raise ValueError("Model not fitted")
+        if self.trn is None or "STUDYTYPE" not in X.columns:
+            from src.models.ensemble import rank01
+            P = np.column_stack([rank01(m.predict(X)) for m in self.members])
+            return P.mean(axis=1)
+        studytype = X["STUDYTYPE"]
+        Xt = X.copy()
+        if self.rank_cols is not None:
+            cols = [c for c in self.rank_cols if c in self.trn._continuous_cols]
+            self.trn._continuous_cols = cols
+        Xt = self.trn.transform(Xt, studytype)
+        if "STUDYTYPE" in Xt.columns:
+            Xt = Xt.drop(columns=["STUDYTYPE"])
+        from src.models.ensemble import rank01
+        P = np.column_stack([rank01(m.predict(Xt)) for m in self.members])
+        return P.mean(axis=1)
 
 
 def _load_monotone_constraints(path: str = "configs/monotone.yaml") -> dict[str, int]:
@@ -222,12 +340,16 @@ def _print_result(result, label: str) -> None:
     """Print one experiment result row."""
     print(f"{label}:")
     print(f"  registry_c={result.mean_registry_c:.4f}")
+    if result.registry_c_sd is not None:
+        print(f"  registry_c_sd={result.registry_c_sd:.4f}")
     if result.paired_delta_mean is not None:
         print(f"  paired_delta={result.paired_delta_mean:+.4f}")
     if result.paired_delta_se is not None:
         print(f"  paired_delta_se={result.paired_delta_se:.4f}")
     if result.wins_out_of_folds is not None:
         print(f"  wins={result.wins_out_of_folds}")
+    if result.n_pairs is not None:
+        print(f"  n_pairs={result.n_pairs}")
     if result.mean_trial_like_c is not None:
         print(f"  trial_like_c={result.mean_trial_like_c:.4f}")
     if result.mean_stress_c is not None:
@@ -243,21 +365,34 @@ def run_e1a(
 
     Rule: robustness. Applies per-STUDYTYPE rank-normalization to every
     numeric column with more than 3 unique values inside each CV fold.
+
+    Uses the actual ensemble members (CoxRidge, XGBCox, ETMart), each wrapped
+    with TypeRankNorm, rank-averaged as in the baseline. Also logs a same-model
+    no-TypeRankNorm control (ensemble without TypeRankNorm).
     """
     X, y, event = _load_data()
 
-    def factory():
-        return RankNormModel(lambda: CoxRidge(l2=0.05), rank_cols=None)
+    member_factories = [
+        lambda: CoxRidge(l2=0.05),
+        lambda: XGBCox(),
+        lambda: ETMart(),
+    ]
 
-    # Load baseline from frozen OOF + baseline model run
+    def factory():
+        return TypeRankNormEnsemble(member_factories, rank_cols=None)
+
+    # Same-model no-TypeRankNorm control: ensemble without TypeRankNorm.
+    def control_factory():
+        return RankEnsemble(member_factories)
+
     if baseline_scores is None:
         baseline_scores = load_baseline_scores()
     baseline_fold_c = baseline_scores["fold_c"]
     baseline_registry_c = baseline_scores["registry_c"]
 
-    return run_experiment(
-        idea="E1a: TypeRankNorm on all eligible numeric columns",
-        change="Per-STUDYTYPE rank-normalization of all eligible numeric columns",
+    result = run_experiment(
+        idea="E1a: TypeRankNorm on all eligible numeric columns (ensemble)",
+        change="Per-STUDYTYPE rank-normalization of all eligible numeric columns on ensemble members",
         X=X,
         y=y,
         event=event,
@@ -270,6 +405,54 @@ def run_e1a(
         baseline_fold_c=baseline_fold_c,
         path=path,
     )
+
+    # Log the no-TypeRankNorm control
+    run_experiment(
+        idea="E1a control: ensemble without TypeRankNorm (same-model control)",
+        change="Rank-averaged ensemble (CoxRidge + XGBCox + ETMart), no TypeRankNorm",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=control_factory,
+        rule="performance",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+    print(f"E1a: registry_c={result.mean_registry_c:.4f}")
+    print(f"E1a: pooled_per_repeat_registry_c={result.pooled_per_repeat_registry_c:.4f}")
+    print(f"E1a: paired_delta={result.paired_delta_mean:+.4f}")
+    if result.paired_delta_se is not None:
+        print(f"E1a: paired_delta_se={result.paired_delta_se:.4f}")
+    print(f"E1a: wins={result.wins_out_of_folds}")
+    print(f"E1a: n_pairs={result.n_pairs}")
+    print(f"E1a: registry_c_sd={result.registry_c_sd:.4f}" if result.registry_c_sd is not None else "E1a: registry_c_sd=None")
+    print(f"E1a: kept={result.kept}")
+    print(f"E1a: trial_like_c={result.mean_trial_like_c}")
+    print(f"E1a: stress_c={result.mean_stress_c}")
+    print(f"E1a: stress_shift_c={result.mean_stress_shift_c}")
+    print(f"E1a: spearman(clean, shifted)={result.mean_spearman_clean_shifted}" if result.mean_spearman_clean_shifted is not None else "E1a: spearman=None")
+    print(f"E1a: cols_used={result.mean_cols_used}" if result.mean_cols_used is not None else "E1a: cols_used=None")
+
+    # Requirement 4: per-column rank-change under jitter + restricted TypeRankNorm test
+    study_type = X["STUDYTYPE"] if "STUDYTYPE" in X.columns else None
+    if study_type is not None:
+        rank_changes = compute_per_column_rank_change(X, study_type, jitter=0.05)
+        top_changes = sorted(rank_changes.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        print("\nE1a: Top 10 columns by rank-change fraction under jitter (0.05):")
+        for col, frac in top_changes:
+            print(f"  {col}: {frac:.4f}")
+
+        restricted_cols = get_restricted_rank_cols(X, min_unique=20, max_mode_share=0.50)
+        print(f"\nE1a: Restricted TypeRankNorm columns (>=20 uniq, mode share <50%): {len(restricted_cols)} of {len(X.select_dtypes(include='number').columns)} numeric columns")
+    else:
+        print("\nE1a: STUDYTYPE column not found — skipping per-column rank-change analysis")
+
+    return result
 
 
 def run_e1b(
@@ -280,21 +463,35 @@ def run_e1b(
 
     Rule: robustness. Applies per-STUDYTYPE rank-normalization only to the
     longitudinal summary columns (v_, e_, g_, q_ prefixes from ``_long_summary``).
+
+    Uses the actual ensemble members (CoxRidge, XGBCox, ETMart), each wrapped
+    with TypeRankNorm on longitudinal columns only, rank-averaged as in the
+    baseline. Also logs a same-model no-TypeRankNorm control.
     """
     X, y, event = _load_data()
     long_cols = _long_cols(X.columns.tolist())
 
+    member_factories = [
+        lambda: CoxRidge(l2=0.05),
+        lambda: XGBCox(),
+        lambda: ETMart(),
+    ]
+
     def factory():
-        return RankNormModel(lambda: CoxRidge(l2=0.05), rank_cols=long_cols)
+        return TypeRankNormEnsemble(member_factories, rank_cols=long_cols)
+
+    # Same-model no-TypeRankNorm control
+    def control_factory():
+        return RankEnsemble(member_factories)
 
     if baseline_scores is None:
         baseline_scores = load_baseline_scores()
     baseline_fold_c = baseline_scores["fold_c"]
     baseline_registry_c = baseline_scores["registry_c"]
 
-    return run_experiment(
-        idea="E1b: TypeRankNorm on longitudinal summary columns only",
-        change="Per-STUDYTYPE rank-normalization of longitudinal summary columns (v_, e_, g_, q_)",
+    result = run_experiment(
+        idea="E1b: TypeRankNorm on longitudinal summary columns only (ensemble)",
+        change="Per-STUDYTYPE rank-normalization of longitudinal summary columns (v_, e_, g_, q_) on ensemble members",
         X=X,
         y=y,
         event=event,
@@ -307,6 +504,40 @@ def run_e1b(
         baseline_fold_c=baseline_fold_c,
         path=path,
     )
+
+    # Log the no-TypeRankNorm control
+    run_experiment(
+        idea="E1b control: ensemble without TypeRankNorm (same-model control)",
+        change="Rank-averaged ensemble (CoxRidge + XGBCox + ETMart), no TypeRankNorm",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=control_factory,
+        rule="performance",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+    print(f"E1b: registry_c={result.mean_registry_c:.4f}")
+    print(f"E1b: pooled_per_repeat_registry_c={result.pooled_per_repeat_registry_c:.4f}")
+    print(f"E1b: paired_delta={result.paired_delta_mean:+.4f}")
+    if result.paired_delta_se is not None:
+        print(f"E1b: paired_delta_se={result.paired_delta_se:.4f}")
+    print(f"E1b: wins={result.wins_out_of_folds}")
+    print(f"E1b: n_pairs={result.n_pairs}")
+    print(f"E1b: registry_c_sd={result.registry_c_sd:.4f}" if result.registry_c_sd is not None else "E1b: registry_c_sd=None")
+    print(f"E1b: kept={result.kept}")
+    print(f"E1b: trial_like_c={result.mean_trial_like_c}")
+    print(f"E1b: stress_c={result.mean_stress_c}")
+    print(f"E1b: stress_shift_c={result.mean_stress_shift_c}")
+    print(f"E1b: spearman(clean, shifted)={result.mean_spearman_clean_shifted}" if result.mean_spearman_clean_shifted is not None else "E1b: spearman=None")
+    print(f"E1b: cols_used={result.mean_cols_used}" if result.mean_cols_used is not None else "E1b: cols_used=None")
+
+    return result
 
 
 def run_e2(
@@ -325,6 +556,18 @@ def run_e2(
     """
     X, y, event = _load_data()
     clinical_cols = _clinical_cols(X)
+    p_only_cols = _clinical_cols_p_only(X.columns.tolist())
+
+    print(f"E2 column count: CORE-based clinical = {len(clinical_cols)} columns")
+    print(f"E2b column count: p_-only clinical = {len(p_only_cols)} columns")
+    print(f"E2 vs E2b column count differ: {len(clinical_cols) != len(p_only_cols)}")
+    only_in_core = sorted(set(clinical_cols) - set(p_only_cols))
+    only_in_p_only = sorted(set(p_only_cols) - set(clinical_cols))
+    if only_in_core:
+        print(f"In CORE-based but not p-only ({len(only_in_core)}): {only_in_core[:10]}...")
+    if only_in_p_only:
+        print(f"In p-only but not CORE-based ({len(only_in_p_only)}): {only_in_p_only}")
+
     monotone = _load_monotone_constraints()
 
     def factory():
@@ -367,12 +610,18 @@ def run_e2b(
     the CORE-based definition. Kept for comparison with E2.
     """
     X, y, event = _load_data()
-    clinical_cols = _clinical_cols_p_only(X.columns.tolist())
+    clinical_cols = _clinical_cols(X)
+    p_only_cols = _clinical_cols_p_only(X.columns.tolist())
+
+    print(f"E2b column count: p_-only clinical = {len(p_only_cols)} columns")
+    print(f"E2 column count: CORE-based clinical = {len(clinical_cols)} columns")
+    print(f"E2 vs E2b column count differ: {len(clinical_cols) != len(p_only_cols)}")
+
     monotone = _load_monotone_constraints()
 
     def factory():
         return XGBCox(
-            cols=clinical_cols,
+            cols=p_only_cols,
             monotone_constraints=monotone,
             rounds=300,
         )
