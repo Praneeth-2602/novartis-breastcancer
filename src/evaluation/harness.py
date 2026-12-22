@@ -410,6 +410,7 @@ def run_experiment(
         n_folds=n_splits,
         registry_c=mean_registry_c,
         registry_c_sd=registry_c_sd,
+        pooled_per_repeat_registry_c=pooled_per_repeat_registry_c,
         paired_delta=paired_delta_mean,
         paired_delta_se=paired_delta_se,
         wins=wins_out_of_folds,

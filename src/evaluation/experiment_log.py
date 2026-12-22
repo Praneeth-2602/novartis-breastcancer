@@ -41,6 +41,7 @@ SCHEMA_COLUMNS = [
     "n_folds",
     "registry_c",
     "registry_c_sd",
+    "pooled_per_repeat_registry_c",
     "paired_delta",
     "paired_delta_se",
     "wins",
@@ -97,6 +98,7 @@ class ExperimentRecord:
     n_folds: int = 5
     registry_c: Optional[float] = None
     registry_c_sd: Optional[float] = None
+    pooled_per_repeat_registry_c: Optional[float] = None
     paired_delta: Optional[float] = None
     paired_delta_se: Optional[float] = None
     wins: Optional[int] = None
@@ -129,6 +131,10 @@ def migrate_results_csv(path: Path = RESULTS_CSV) -> None:
 
     Old rows are preserved with superseded=True and empty values for new
     columns. Old column names are renamed to their D3 equivalents.
+
+    Idempotent: if the CSV is already in D3 format but missing columns
+    from the current SCHEMA_COLUMNS (e.g. a newly added column), those
+    columns are added with empty values.
     """
     if not path.exists():
         return
@@ -138,7 +144,21 @@ def migrate_results_csv(path: Path = RESULTS_CSV) -> None:
         return
 
     # Check if already migrated (has run_id column)
-    if old_rows and "run_id" in old_rows[0]:
+    already_migrated = old_rows and "run_id" in old_rows[0]
+
+    if already_migrated:
+        # Add any missing columns from SCHEMA_COLUMNS with empty values
+        missing = [col for col in SCHEMA_COLUMNS if col not in old_rows[0]]
+        if not missing:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=SCHEMA_COLUMNS)
+            writer.writeheader()
+            for row in old_rows:
+                for col in missing:
+                    row.setdefault(col, "")
+                writer.writerow({col: row.get(col, "") for col in SCHEMA_COLUMNS})
         return
 
     new_rows = []
@@ -173,6 +193,7 @@ def log_experiment(
     n_folds: int = 5,
     registry_c: Optional[float] = None,
     registry_c_sd: Optional[float] = None,
+    pooled_per_repeat_registry_c: Optional[float] = None,
     paired_delta: Optional[float] = None,
     paired_delta_se: Optional[float] = None,
     wins: Optional[int] = None,
@@ -233,6 +254,7 @@ def log_experiment(
         n_folds=n_folds,
         registry_c=registry_c,
         registry_c_sd=registry_c_sd,
+        pooled_per_repeat_registry_c=pooled_per_repeat_registry_c,
         paired_delta=paired_delta,
         paired_delta_se=paired_delta_se,
         wins=wins,

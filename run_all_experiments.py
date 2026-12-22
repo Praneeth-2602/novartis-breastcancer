@@ -16,6 +16,7 @@ from src.evaluation.experiments import (
     run_e1b,
     run_e2,
     run_e2b,
+    run_e2c,
 )
 
 
@@ -54,6 +55,12 @@ def main():
     print()
 
     print("=" * 60)
+    print("Running E2c: Rank ensemble on clinical columns only")
+    print("=" * 60)
+    result_e2c = run_e2c(baseline_scores=baseline_scores)
+    print()
+
+    print("=" * 60)
     print("SUMMARY")
     print("=" * 60)
     for label, r in [
@@ -61,6 +68,7 @@ def main():
         ("E1b", result_e1b),
         ("E2", result_e2),
         ("E2b", result_e2b),
+        ("E2c", result_e2c),
     ]:
         print(f"\n{label}:")
         print(f"  registry_c={r.mean_registry_c:.4f}")

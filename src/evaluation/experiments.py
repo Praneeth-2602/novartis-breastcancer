@@ -433,14 +433,29 @@ def run_e1a(
     print(f"E1a: registry_c_sd={result.registry_c_sd:.4f}" if result.registry_c_sd is not None else "E1a: registry_c_sd=None")
     print(f"E1a: kept={result.kept}")
     print(f"E1a: trial_like_c={result.mean_trial_like_c}")
+    print(f"E1a: trial_like_delta={result.mean_trial_like_c - baseline_scores.get('trial_like_c'):+.4f}" if result.mean_trial_like_c is not None and baseline_scores.get('trial_like_c') is not None else "E1a: trial_like_delta=None")
     print(f"E1a: stress_c={result.mean_stress_c}")
+    print(f"E1a: stress_delta={result.mean_stress_c - baseline_scores.get('stress_c'):+.4f}" if result.mean_stress_c is not None and baseline_scores.get('stress_c') is not None else "E1a: stress_delta=None")
     print(f"E1a: stress_shift_c={result.mean_stress_shift_c}")
+    print(f"E1a: stress_shift_delta={result.mean_stress_shift_c - baseline_scores.get('stress_shift_c'):+.4f}" if result.mean_stress_shift_c is not None and baseline_scores.get('stress_shift_c') is not None else "E1a: stress_shift_delta=None")
     print(f"E1a: spearman(clean, shifted)={result.mean_spearman_clean_shifted}" if result.mean_spearman_clean_shifted is not None else "E1a: spearman=None")
     print(f"E1a: cols_used={result.mean_cols_used}" if result.mean_cols_used is not None else "E1a: cols_used=None")
 
-    # Requirement 4: per-column rank-change under jitter + restricted TypeRankNorm test
+    # Requirement 2: print exact columns transformed per variant with per-member details
     study_type = X["STUDYTYPE"] if "STUDYTYPE" in X.columns else None
     if study_type is not None:
+        # Columns that TypeRankNorm would apply to (all eligible numeric)
+        trn = TypeRankNorm()
+        trn.fit(X, study_type)
+        all_rank_cols = list(trn._continuous_cols)
+        print(f"\nE1a: TypeRankNorm columns (all eligible numeric, {len(all_rank_cols)} of {len(X.select_dtypes(include='number').columns)} numeric):")
+        for i, col in enumerate(all_rank_cols):
+            print(f"  {i+1:3d}. {col}")
+        print(f"  Per-member detail: TypeRankNorm applied to all {len(all_rank_cols)} columns above, then each member fit on transformed data:")
+        print(f"    - CoxRidge(l2=0.05): TypeRankNorm on {len(all_rank_cols)} columns → fit on transformed X")
+        print(f"    - XGBCox: TypeRankNorm on {len(all_rank_cols)} columns → fit on transformed X")
+        print(f"    - ETMart: TypeRankNorm on {len(all_rank_cols)} columns → fit on transformed X")
+
         rank_changes = compute_per_column_rank_change(X, study_type, jitter=0.05)
         top_changes = sorted(rank_changes.items(), key=lambda kv: kv[1], reverse=True)[:10]
         print("\nE1a: Top 10 columns by rank-change fraction under jitter (0.05):")
@@ -532,10 +547,33 @@ def run_e1b(
     print(f"E1b: registry_c_sd={result.registry_c_sd:.4f}" if result.registry_c_sd is not None else "E1b: registry_c_sd=None")
     print(f"E1b: kept={result.kept}")
     print(f"E1b: trial_like_c={result.mean_trial_like_c}")
+    print(f"E1b: trial_like_delta={result.mean_trial_like_c - baseline_scores.get('trial_like_c'):+.4f}" if result.mean_trial_like_c is not None and baseline_scores.get('trial_like_c') is not None else "E1b: trial_like_delta=None")
     print(f"E1b: stress_c={result.mean_stress_c}")
+    print(f"E1b: stress_delta={result.mean_stress_c - baseline_scores.get('stress_c'):+.4f}" if result.mean_stress_c is not None and baseline_scores.get('stress_c') is not None else "E1b: stress_delta=None")
     print(f"E1b: stress_shift_c={result.mean_stress_shift_c}")
+    print(f"E1b: stress_shift_delta={result.mean_stress_shift_c - baseline_scores.get('stress_shift_c'):+.4f}" if result.mean_stress_shift_c is not None and baseline_scores.get('stress_shift_c') is not None else "E1b: stress_shift_delta=None")
     print(f"E1b: spearman(clean, shifted)={result.mean_spearman_clean_shifted}" if result.mean_spearman_clean_shifted is not None else "E1b: spearman=None")
     print(f"E1b: cols_used={result.mean_cols_used}" if result.mean_cols_used is not None else "E1b: cols_used=None")
+
+    # Requirement 2: print exact columns transformed per variant with per-member details
+    study_type = X["STUDYTYPE"] if "STUDYTYPE" in X.columns else None
+    if study_type is not None:
+        long_cols = _long_cols(X.columns.tolist())
+        trn = TypeRankNorm()
+        trn.fit(X, study_type)
+        long_rank_cols = [c for c in long_cols if c in trn._continuous_cols]
+        print(f"\nE1b: TypeRankNorm columns (longitudinal summary, {len(long_rank_cols)} of {len(long_cols)} longitudinal):")
+        for i, col in enumerate(long_rank_cols):
+            print(f"  {i+1:3d}. {col}")
+        skipped = [c for c in long_cols if c not in trn._continuous_cols]
+        if skipped:
+            print(f"  Skipped (not continuous / <=3 uniq): {skipped}")
+        print(f"  Per-member detail: TypeRankNorm applied to {len(long_rank_cols)} longitudinal columns above, then each member fit on transformed data:")
+        print(f"    - CoxRidge(l2=0.05): TypeRankNorm on {len(long_rank_cols)} columns → fit on transformed X")
+        print(f"    - XGBCox: TypeRankNorm on {len(long_rank_cols)} columns → fit on transformed X")
+        print(f"    - ETMart: TypeRankNorm on {len(long_rank_cols)} columns → fit on transformed X")
+    else:
+        print("\nE1b: STUDYTYPE column not found — skipping per-column analysis")
 
     return result
 
@@ -582,7 +620,7 @@ def run_e2(
     baseline_fold_c = baseline_scores["fold_c"]
     baseline_registry_c = baseline_scores["registry_c"]
 
-    return run_experiment(
+    result = run_experiment(
         idea="E2: Routing by STUDYTYPE — Type 1 branch (XGB Cox on clinical columns)",
         change="XGB Cox on clinical columns only with monotone constraints",
         X=X,
@@ -598,6 +636,35 @@ def run_e2(
         baseline_fold_c=baseline_fold_c,
         path=path,
     )
+    _print_full_result("E2", result, baseline_scores)
+    return result
+
+
+def _print_full_result(label: str, result, baseline_scores: dict) -> None:
+    """Print full experiment result including all deltas vs baseline."""
+    print(f"{label}: registry_c={result.mean_registry_c:.4f}")
+    print(f"{label}: pooled_per_repeat_registry_c={result.pooled_per_repeat_registry_c:.4f}")
+    print(f"{label}: paired_delta={result.paired_delta_mean:+.4f}")
+    if result.paired_delta_se is not None:
+        print(f"{label}: paired_delta_se={result.paired_delta_se:.4f}")
+    print(f"{label}: wins={result.wins_out_of_folds}")
+    print(f"{label}: n_pairs={result.n_pairs}")
+    print(f"{label}: registry_c_sd={result.registry_c_sd:.4f}" if result.registry_c_sd is not None else f"{label}: registry_c_sd=None")
+    print(f"{label}: kept={result.kept}")
+    tl = result.mean_trial_like_c
+    print(f"{label}: trial_like_c={tl}" if tl is not None else f"{label}: trial_like_c=None")
+    if tl is not None and baseline_scores.get('trial_like_c') is not None:
+        print(f"{label}: trial_like_delta={tl - baseline_scores['trial_like_c']:+.4f}")
+    sc = result.mean_stress_c
+    print(f"{label}: stress_c={sc}" if sc is not None else f"{label}: stress_c=None")
+    if sc is not None and baseline_scores.get('stress_c') is not None:
+        print(f"{label}: stress_delta={sc - baseline_scores['stress_c']:+.4f}")
+    ssc = result.mean_stress_shift_c
+    print(f"{label}: stress_shift_c={ssc}" if ssc is not None else f"{label}: stress_shift_c=None")
+    if ssc is not None and baseline_scores.get('stress_shift_c') is not None:
+        print(f"{label}: stress_shift_delta={ssc - baseline_scores['stress_shift_c']:+.4f}")
+    print(f"{label}: spearman(clean, shifted)={result.mean_spearman_clean_shifted}" if result.mean_spearman_clean_shifted is not None else f"{label}: spearman=None")
+    print(f"{label}: cols_used={result.mean_cols_used}" if result.mean_cols_used is not None else f"{label}: cols_used=None")
 
 
 def run_e2b(
@@ -631,7 +698,7 @@ def run_e2b(
     baseline_fold_c = baseline_scores["fold_c"]
     baseline_registry_c = baseline_scores["registry_c"]
 
-    return run_experiment(
+    result = run_experiment(
         idea="E2b: Routing by STUDYTYPE — Type 1 branch (XGB Cox on p_-only clinical columns)",
         change="XGB Cox on p_-only clinical columns with monotone constraints",
         X=X,
@@ -647,6 +714,57 @@ def run_e2b(
         baseline_fold_c=baseline_fold_c,
         path=path,
     )
+    _print_full_result("E2b", result, baseline_scores)
+    return result
+
+
+def run_e2c(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E2c: Rank ensemble (CoxRidge + XGBCox + ETMart) on clinical columns only.
+
+    Rule: robustness. Uses only the notebook's clinical columns — CORE columns
+    with p_/m_/r_/s_/e_/q_ prefixes (same as ``_clinical_cols``). All three
+    ensemble members are rank-averaged on the clinical-only feature set.
+    Evaluated through the same paired 10x5-fold CV harness against the frozen
+    ensemble baseline.
+    """
+    X, y, event = _load_data()
+    clinical_cols = _clinical_cols(X)
+
+    print(f"E2c column count: clinical (CORE p_/m_/r_/s_/e_/q_) = {len(clinical_cols)} columns")
+
+    def factory():
+        return RankEnsemble([
+            lambda: CoxRidge(l2=0.05),
+            lambda: XGBCox(),
+            lambda: ETMart(),
+        ])
+
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_fold_c = baseline_scores["fold_c"]
+    baseline_registry_c = baseline_scores["registry_c"]
+
+    result = run_experiment(
+        idea="E2c: Rank ensemble on clinical columns only (CORE p_/m_/r_/s_/e_/q_)",
+        change="Rank-averaged CoxRidge + XGBCox + ETMart on clinical columns only",
+        X=X[clinical_cols],
+        y=y,
+        event=event,
+        model_factory=factory,
+        rule="robustness",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+    _print_full_result("E2c", result, baseline_scores)
+    return result
 
 
 def verify_clinical_lists(X: pd.DataFrame) -> None:

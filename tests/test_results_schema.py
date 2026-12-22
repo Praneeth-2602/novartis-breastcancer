@@ -21,7 +21,8 @@ RESULTS_PATH = RESULTS_CSV
 EXPECTED_COLUMNS = [
     "run_id", "timestamp", "phase", "idea", "description", "rule",
     "config_hash", "git_hash", "n_repeats", "n_folds",
-    "registry_c", "registry_c_sd", "paired_delta", "paired_delta_se",
+    "registry_c", "registry_c_sd", "pooled_per_repeat_registry_c",
+    "paired_delta", "paired_delta_se",
     "wins", "n_pairs", "trial_like_c", "trial_like_delta",
     "stress_c", "stress_delta", "stress_shift_c", "stress_shift_delta",
     "robust_delta_floor",
