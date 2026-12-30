@@ -25,8 +25,8 @@ from ..features.engineer import TypeRankNorm, RankNormModel
 from ..models.cox_ridge import CoxRidge
 from ..models.xgb_cox import XGBCox
 from ..models.martingale import ETMart
-from ..models.ensemble import RankEnsemble, rank01
-from .harness import run_experiment
+from ..models.ensemble import RankEnsemble, BlendModel, rank01
+from .harness import run_experiment, _split_trial_like
 from ..utils import EXPERIMENTS_DIR
 import hashlib
 import json
@@ -98,6 +98,179 @@ _ENSEMBLE_BASELINE_CACHE: Optional[dict] = None
 _ENSEMBLE_BASELINE_PATH = EXPERIMENTS_DIR / "baseline" / "ensemble_scores.json"
 
 
+def _pooled_per_repeat_from_oof() -> float:
+    """Compute pooled-per-repeat registry C-index from stored baseline OOF.
+
+    For each repeat, pools all 5 fold test sets (concatenated predictions,
+    targets, and events), computes Harrell's C on the pooled repeat data,
+    then averages across the 10 repeats.
+    """
+    from .harness import c_index
+
+    oof_path = EXPERIMENTS_DIR / "baseline" / "oof_rank_ensemble.npy"
+    folds_path = EXPERIMENTS_DIR / "baseline" / "folds.parquet"
+
+    oof = np.load(oof_path)  # (n_train, n_repeats)
+    folds_df = pd.read_parquet(folds_path)
+
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    y = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+
+    usubj_to_row = {usubj: i for i, usubj in enumerate(F.index)}
+
+    pooled_cs = []
+    for repeat in range(10):
+        mask = folds_df["repeat"] == repeat
+        test_usubjs = folds_df.loc[mask, "USUBJID"].values
+        rows = [usubj_to_row[u] for u in test_usubjs]
+        y_rep = y[rows]
+        pred_rep = oof[rows, repeat]
+        e_rep = event[rows]
+        usable = e_rep >= 0
+        if usable.any():
+            pooled_cs.append(c_index(y_rep[usable], pred_rep[usable], e_rep[usable]))
+        else:
+            pooled_cs.append(c_index(y_rep, pred_rep))
+    return float(np.nanmean(pooled_cs))
+
+
+def _pooled_per_repeat_from_oof_e2c() -> float:
+    """Compute pooled-per-repeat registry C-index from stored E2c OOF.
+
+    Same pooling logic as _pooled_per_repeat_from_oof but using
+    experiments/e2c/oof_rank_ensemble.npy (shape: n_train x 10 repeats).
+    """
+    from .harness import c_index
+
+    oof_path = EXPERIMENTS_DIR / "e2c" / "oof_rank_ensemble.npy"
+    folds_path = EXPERIMENTS_DIR / "baseline" / "folds.parquet"
+
+    oof = np.load(oof_path)  # (n_train, n_repeats)
+    folds_df = pd.read_parquet(folds_path)
+
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    y = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+
+    usubj_to_row = {usubj: i for i, usubj in enumerate(F.index)}
+
+    pooled_cs = []
+    for repeat in range(10):
+        mask = folds_df["repeat"] == repeat
+        test_usubjs = folds_df.loc[mask, "USUBJID"].values
+        rows = [usubj_to_row[u] for u in test_usubjs]
+        y_rep = y[rows]
+        pred_rep = oof[rows, repeat]
+        e_rep = event[rows]
+        usable = e_rep >= 0
+        if usable.any():
+            pooled_cs.append(c_index(y_rep[usable], pred_rep[usable], e_rep[usable]))
+        else:
+            pooled_cs.append(c_index(y_rep, pred_rep))
+    return float(np.nanmean(pooled_cs))
+
+
+def _pooled_per_repeat_from_oof_e2d(combined_oof: np.ndarray) -> float:
+    """Compute pooled-per-repeat registry C-index from combined baseline+E2c OOF.
+
+    ``combined_oof`` has shape (n_train, n_repeats). Same pooling logic as
+    _pooled_per_repeat_from_oof.
+    """
+    from .harness import c_index
+
+    folds_path = EXPERIMENTS_DIR / "baseline" / "folds.parquet"
+    folds_df = pd.read_parquet(folds_path)
+
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    y = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+
+    usubj_to_row = {usubj: i for i, usubj in enumerate(F.index)}
+
+    pooled_cs = []
+    for repeat in range(10):
+        mask = folds_df["repeat"] == repeat
+        test_usubjs = folds_df.loc[mask, "USUBJID"].values
+        rows = [usubj_to_row[u] for u in test_usubjs]
+        y_rep = y[rows]
+        pred_rep = combined_oof[rows, repeat]
+        e_rep = event[rows]
+        usable = e_rep >= 0
+        if usable.any():
+            pooled_cs.append(c_index(y_rep[usable], pred_rep[usable], e_rep[usable]))
+        else:
+            pooled_cs.append(c_index(y_rep, pred_rep))
+    return float(np.nanmean(pooled_cs))
+
+
+def _bootstrap_ci_patient_level(baseline_oof: np.ndarray, e2c_oof: np.ndarray,
+                                 y: np.ndarray, event: np.ndarray,
+                                 subset_mask: np.ndarray = None,
+                                 n_bootstraps: int = 2000, seed: int = 42,
+                                 ci: float = 0.95) -> tuple[float, float]:
+    """Patient-level bootstrap 95% CI for E2c-vs-baseline delta on pooled OOF.
+
+    For each bootstrap resample of patients:
+      - For each repeat, compute Harrell's C-index on the resampled patients
+        using that repeat's OOF predictions.
+      - Average the C-index across repeats for baseline and E2c.
+      - Compute the delta.
+
+    If subset_mask is provided, only patients in the subset are resampled
+    (used for trial_like_delta). Returns the (lo, hi) quantiles of the
+    bootstrap delta distribution at the given confidence level.
+    """
+    from .harness import c_index
+
+    rng = np.random.default_rng(seed)
+    n = len(y)
+
+    if subset_mask is not None:
+        sub_idx = np.where(subset_mask)[0]
+        n_sub = len(sub_idx)
+        baseline_oof_sub = baseline_oof[sub_idx]
+        e2c_oof_sub = e2c_oof[sub_idx]
+        y_sub = y[sub_idx]
+        event_sub = event[sub_idx]
+    else:
+        n_sub = n
+        baseline_oof_sub = baseline_oof
+        e2c_oof_sub = e2c_oof
+        y_sub = y
+        event_sub = event
+
+    n_repeats = baseline_oof_sub.shape[1]
+    deltas = []
+    for _ in range(n_bootstraps):
+        idx = rng.integers(0, n_sub, size=n_sub)
+        y_rep = y_sub[idx]
+        e_rep = event_sub[idx]
+
+        b_cs = []
+        e_cs = []
+        for r in range(n_repeats):
+            b_pred = baseline_oof_sub[idx, r]
+            e_pred = e2c_oof_sub[idx, r]
+            b_cs.append(c_index(y_rep, b_pred, e_rep))
+            e_cs.append(c_index(y_rep, e_pred, e_rep))
+
+        b_c = float(np.nanmean(b_cs))
+        e_c = float(np.nanmean(e_cs))
+        deltas.append(e_c - b_c)
+
+    alpha = (1 - ci) / 2
+    lo = float(np.quantile(deltas, alpha))
+    hi = float(np.quantile(deltas, 1 - alpha))
+    return lo, hi
+
+
 def _compute_ensemble_baseline_scores() -> dict:
     """Compute the frozen ensemble's trial_like_c, stress_c, stress_shift_c once.
 
@@ -120,6 +293,9 @@ def _compute_ensemble_baseline_scores() -> dict:
 
     fold_c = load_baseline_fold_c()
     registry_c = float(np.nanmean(fold_c))
+
+    # Pooled-per-repeat registry C from stored OOF (Req 1)
+    pooled_per_repeat_registry_c = _pooled_per_repeat_from_oof()
 
     X, y, event = _load_data()
 
@@ -145,6 +321,7 @@ def _compute_ensemble_baseline_scores() -> dict:
     data = {
         "registry_c": registry_c,
         "registry_c_sd": float(np.nanstd([fr.registry_c for fr in result.fold_results], ddof=1)) if result.fold_results else None,
+        "pooled_per_repeat_registry_c": pooled_per_repeat_registry_c,
         "trial_like_c": result.mean_trial_like_c,
         "stress_c": result.mean_stress_c,
         "stress_shift_c": result.mean_stress_shift_c,
@@ -171,6 +348,27 @@ def _config_hash(idea: str, change: str, rule: str,
     """Stable hash of the experiment configuration for reproducibility."""
     cfg = f"{idea}|{change}|{rule}|{robust_delta_floor}"
     return hashlib.sha256(cfg.encode()).hexdigest()[:16]
+
+
+def _bootstrap_ci(values: list[float], n_bootstraps: int = 2000,
+                  seed: int = 42, ci: float = 0.95) -> tuple[float, float]:
+    """Bootstrap confidence interval (resample patients) for a list of values.
+
+    Resamples the input values with replacement ``n_bootstraps`` times,
+    computes the mean of each resample, and returns the (lo, hi) quantiles
+    of the bootstrap distribution at the given confidence level.
+    """
+    rng = np.random.default_rng(seed)
+    values = np.asarray(values, dtype=float)
+    n = len(values)
+    boot_means = []
+    for _ in range(n_bootstraps):
+        idx = rng.integers(0, n, size=n)
+        boot_means.append(float(np.mean(values[idx])))
+    alpha = (1 - ci) / 2
+    lo = float(np.quantile(boot_means, alpha))
+    hi = float(np.quantile(boot_means, 1 - alpha))
+    return lo, hi
 
 
 def load_baseline_scores() -> dict:
@@ -735,6 +933,12 @@ def run_e2c(
 
     print(f"E2c column count: clinical (CORE p_/m_/r_/s_/e_/q_) = {len(clinical_cols)} columns")
 
+    # Req 2: trial-like n_rows and n_events
+    tl_mask = _split_trial_like(X)
+    n_rows_trial_like = int(tl_mask.sum())
+    n_events_trial_like = int(event[tl_mask].sum()) if event is not None else None
+    print(f"E2c trial-like subset: n_rows={n_rows_trial_like}, n_events={n_events_trial_like}")
+
     def factory():
         return RankEnsemble([
             lambda: CoxRidge(l2=0.05),
@@ -763,7 +967,340 @@ def run_e2c(
         path=path,
     )
 
+    # Req 1: save E2c OOF predictions for E2d
+    _save_e2c_oof(X[clinical_cols], y, event, factory)
+
+    # Req 2: bootstrap 95% CI for deltas
+    baseline_oof = np.load(EXPERIMENTS_DIR / "baseline" / "oof_rank_ensemble.npy")
+    e2c_oof = np.load(EXPERIMENTS_DIR / "e2c" / "oof_rank_ensemble.npy")
+    _print_e2c_bootstrap_ci(
+        result, baseline_scores,
+        baseline_oof=baseline_oof, e2c_oof=e2c_oof, y=y, event=event,
+        tl_mask=tl_mask,
+    )
+
     _print_full_result("E2c", result, baseline_scores)
+    print(f"E2c trial-like n_rows={n_rows_trial_like}, n_events={n_events_trial_like}")
+    return result
+
+
+def _save_e2c_oof(X: pd.DataFrame, y: np.ndarray, event: np.ndarray,
+                  factory) -> None:
+    """Save E2c OOF predictions for E2d rank-averaging (Req 1).
+
+    Runs the same 10x5-fold CV (RepeatedKFold, seed 42) and stores per-fold
+    test-set predictions in experiments/e2c/oof_rank_ensemble.npy
+    (shape: n_train x 10 repeats).
+    """
+    from sklearn.model_selection import RepeatedKFold
+
+    E2C_DIR = EXPERIMENTS_DIR / "e2c"
+    E2C_DIR.mkdir(parents=True, exist_ok=True)
+
+    rkf = RepeatedKFold(n_splits=5, n_repeats=10, random_state=42)
+    n = len(X)
+    oof = np.full((n, 10), np.nan)
+
+    for repeat_idx, (train_idx, test_idx) in enumerate(rkf.split(X)):
+        repeat = repeat_idx // 5  # 0..9
+        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+        y_train, y_test = y[train_idx], y[test_idx]
+        e_train, e_test = event[train_idx], event[test_idx]
+
+        model = factory()
+        fit_params = {}
+        if e_train is not None:
+            fit_params = {"E": e_train}
+        try:
+            model.fit(X_train, y_train, **fit_params)
+        except TypeError:
+            model.fit(X_train, y_train)
+
+        if hasattr(model, "predict_proba"):
+            y_pred = model.predict_proba(X_test)[:, 1]
+        else:
+            y_pred = model.predict(X_test)
+
+        oof[test_idx, repeat] = y_pred
+
+    np.save(E2C_DIR / "oof_rank_ensemble.npy", oof)
+    print(f"E2c OOF saved to {E2C_DIR / 'oof_rank_ensemble.npy'} (shape={oof.shape})")
+
+
+def _print_e2c_bootstrap_ci(result, baseline_scores: dict,
+                             baseline_oof: np.ndarray = None,
+                             e2c_oof: np.ndarray = None,
+                             y: np.ndarray = None,
+                             event: np.ndarray = None,
+                             tl_mask: np.ndarray = None) -> None:
+    """Print bootstrap 95% CI for E2c deltas (Req 2).
+
+    Prints fold-level bootstrap (resampling the 50 fold deltas) and, when
+    pooled OOF arrays are provided, patient-level bootstrap on pooled OOF
+    (resampling patients with replacement, computing C-index per repeat then
+    averaging across repeats).
+
+    Patient-level CI is computed for registry_delta (all patients) and
+    trial_like_delta (subset_mask applied). Stress / stress_shift deltas
+    use fold-level bootstrap only — patient-level bootstrap would require
+    OOF predictions stored under perturbation, which run_experiment does
+    retain (perturbation is applied per-fold inside the CV loop).
+    """
+    tl_deltas: list[float] = []
+    stress_deltas: list[float] = []
+    stress_shift_deltas: list[float] = []
+
+    b_tl = baseline_scores.get("trial_like_c")
+    b_stress = baseline_scores.get("stress_c")
+    b_shift = baseline_scores.get("stress_shift_c")
+
+    for fr in result.fold_results:
+        if fr.trial_like_c is not None and b_tl is not None:
+            tl_deltas.append(fr.trial_like_c - b_tl)
+        if fr.stress_c is not None and b_stress is not None:
+            stress_deltas.append(fr.stress_c - b_stress)
+        if fr.stress_shift_c is not None and b_shift is not None:
+            stress_shift_deltas.append(fr.stress_shift_c - b_shift)
+
+    if tl_deltas:
+        lo, hi = _bootstrap_ci(tl_deltas)
+        print(f"E2c trial_like_delta bootstrap 95% CI (fold-level, n=50): [{lo:+.4f}, {hi:+.4f}]")
+    if stress_deltas:
+        lo, hi = _bootstrap_ci(stress_deltas)
+        print(f"E2c stress_delta bootstrap 95% CI (fold-level, n=50): [{lo:+.4f}, {hi:+.4f}]")
+    if stress_shift_deltas:
+        lo, hi = _bootstrap_ci(stress_shift_deltas)
+        print(f"E2c stress_shift_delta bootstrap 95% CI (fold-level, n=50): [{lo:+.4f}, {hi:+.4f}]")
+
+    # Patient-level bootstrap on pooled OOF.
+    if baseline_oof is not None and e2c_oof is not None and y is not None and event is not None:
+        # Registry delta: all patients
+        lo, hi = _bootstrap_ci_patient_level(baseline_oof, e2c_oof, y, event)
+        print(f"E2c registry_delta bootstrap 95% CI (patient-level, pooled OOF, n={len(y)}): [{lo:+.4f}, {hi:+.4f}]")
+
+        # Trial-like delta: subset of patients
+        if tl_mask is not None:
+            n_tl = int(tl_mask.sum())
+            if n_tl > 1:
+                lo, hi = _bootstrap_ci_patient_level(
+                    baseline_oof, e2c_oof, y, event, subset_mask=tl_mask)
+                print(f"E2c trial_like_delta bootstrap 95% CI (patient-level, pooled OOF, n={n_tl}): [{lo:+.4f}, {hi:+.4f}]")
+
+
+class _CombinedOOPredictor:
+    """Predictor that returns stored combined OOF predictions by row position.
+
+    Used by E2d to evaluate rank-averaged baseline+E2c OOF through
+    run_experiment(). Since the predictions are pre-computed OOF values,
+    fit() is a no-op and predict() looks up stored predictions by row index.
+    """
+
+    def __init__(self, combined_oof: np.ndarray):
+        # combined_oof: (n_train, n_repeats); use mean across repeats as the
+        # single prediction per row.
+        self.row_preds = np.nanmean(combined_oof, axis=1)
+
+    def fit(self, X, y, E=None, **kwargs):
+        return self
+
+    def predict(self, X):
+        positions = X.index.values if hasattr(X, "index") else np.arange(len(X))
+        return self.row_preds[positions]
+
+
+def run_e2d(
+    baseline_scores: Optional[dict] = None,
+    path: str = "experiments/results.csv",
+):
+    """E2d: BlendModel — per-STUDYTYPE rank average of [baseline rank ensemble, E2c clinical-only rank ensemble].
+
+    Req 1: Replaces stored-OOF lookup (_CombinedOOPredictor) with real BlendModel
+    that fits both rank ensembles inside each CV fold and predicts via
+    per-STUDYTYPE rank averaging, so stress/stress-shift perturbations actually
+    affect predictions.
+
+    Loads baseline OOF and E2c OOF for reference computations
+    (combined_registry_c exact from OOF, pooled-per-repeat from OOF), but
+    evaluates through run_experiment() with BlendModel doing real refit-and-predict.
+    Also reports the performance-rule decision.
+    """
+    from .harness import c_index
+
+    X, y, event = _load_data()
+    clinical_cols = _clinical_cols(X)
+
+    # Reference: combined OOF exact computation from stored OOF files
+    baseline_oof_path = EXPERIMENTS_DIR / "baseline" / "oof_rank_ensemble.npy"
+    baseline_oof = np.load(baseline_oof_path)  # (n_train, 10)
+
+    e2c_oof_path = EXPERIMENTS_DIR / "e2c" / "oof_rank_ensemble.npy"
+    if not e2c_oof_path.exists():
+        raise FileNotFoundError(
+            f"E2c OOF not found at {e2c_oof_path}. Run run_e2c() first."
+        )
+    e2c_oof = np.load(e2c_oof_path)  # (n_train, 10)
+
+    if baseline_oof.shape != e2c_oof.shape:
+        raise ValueError(
+            f"OOF shape mismatch: baseline {baseline_oof.shape} vs E2c {e2c_oof.shape}"
+        )
+
+    # Rank-average patient-level (per-repeat column ranks averaged)
+    baseline_ranks = np.apply_along_axis(rank01, 0, baseline_oof)
+    e2c_ranks = np.apply_along_axis(rank01, 0, e2c_oof)
+    combined_oof = (baseline_ranks + e2c_ranks) / 2
+
+    # Compute combined fold_c matrix from combined OOF (exact)
+    folds_path = EXPERIMENTS_DIR / "baseline" / "folds.parquet"
+    folds_df = pd.read_parquet(folds_path)
+
+    train = load_train()
+    tabs = load_all_longitudinal("train")
+    F = build_features(train, tabs)
+    y_full = train.set_index(ID_COL)[TARGET_TIME].reindex(F.index).values
+    event_full = train.set_index(ID_COL)[TARGET_EVENT].reindex(F.index).values
+
+    usubj_to_row = {usubj: i for i, usubj in enumerate(F.index)}
+
+    n_repeats = 10
+    n_folds = 5
+    combined_fold_c = np.full((n_repeats, n_folds), np.nan)
+
+    for repeat in range(n_repeats):
+        for fold in range(n_folds):
+            mask = (folds_df["repeat"] == repeat) & (folds_df["fold"] == fold)
+            test_usubjs = folds_df.loc[mask, "USUBJID"].values
+            rows = [usubj_to_row[u] for u in test_usubjs]
+            combined_preds = combined_oof[rows, repeat]
+            y_test = y_full[rows]
+            e_test = event_full[rows]
+            combined_fold_c[repeat, fold] = c_index(y_test, combined_preds, e_test)
+
+    combined_registry_c = float(np.nanmean(combined_fold_c))
+
+    # Pooled-per-repeat registry C from stored combined OOF (Req 2)
+    pooled_per_repeat_combined_oof = _pooled_per_repeat_from_oof_e2d(combined_oof)
+
+    # Pooled-per-repeat registry C from stored E2c OOF (Req 2)
+    pooled_per_repeat_e2c_oof = _pooled_per_repeat_from_oof_e2c()
+
+    # BlendModel factory: real refit-and-predict inside each CV fold
+    def baseline_factory():
+        return RankEnsemble([
+            lambda: CoxRidge(l2=0.05),
+            lambda: XGBCox(),
+            lambda: ETMart(),
+        ])
+
+    def e2c_factory():
+        return RankEnsemble([
+            lambda: CoxRidge(l2=0.05),
+            lambda: XGBCox(),
+            lambda: ETMart(),
+        ])
+
+    def blend_factory():
+        return BlendModel(baseline_factory, e2c_factory, clinical_cols)
+
+    if baseline_scores is None:
+        baseline_scores = load_baseline_scores()
+    baseline_registry_c = baseline_scores["registry_c"]
+    baseline_fold_c = baseline_scores["fold_c"]
+
+    result = run_experiment(
+        idea="E2d: BlendModel — per-STUDYTYPE rank average of baseline + E2c",
+        change="Per-STUDYTYPE rank average of baseline rank ensemble (full features) and E2c rank ensemble (clinical columns)",
+        X=X,
+        y=y,
+        event=event,
+        model_factory=blend_factory,
+        rule="robustness",
+        baseline_registry_c=baseline_registry_c,
+        baseline_trial_like_c=baseline_scores.get("trial_like_c"),
+        baseline_stress_c=baseline_scores.get("stress_c"),
+        baseline_stress_shift_c=baseline_scores.get("stress_shift_c"),
+        baseline_fold_c=baseline_fold_c,
+        path=path,
+    )
+
+    # Pooled-per-repeat registry C from BlendModel run_experiment result
+    pooled_per_repeat_blend = result.pooled_per_repeat_registry_c
+
+    # Performance-rule decision
+    paired_delta = result.paired_delta_mean
+    wins = result.wins_out_of_folds
+    tl = result.mean_trial_like_c
+    sc = result.mean_stress_c
+    ssc = result.mean_stress_shift_c
+
+    b_tl = baseline_scores.get("trial_like_c")
+    b_sc = baseline_scores.get("stress_c")
+    b_ssc = baseline_scores.get("stress_shift_c")
+
+    tl_delta = (tl - b_tl) if (tl is not None and b_tl is not None) else None
+    stress_delta = (sc - b_sc) if (sc is not None and b_sc is not None) else None
+    stress_shift_delta = (ssc - b_ssc) if (ssc is not None and b_ssc is not None) else None
+
+    tol = 0.002
+    no_harm = (
+        (tl_delta is None or tl_delta >= -tol)
+        and (stress_delta is None or stress_delta >= -tol)
+        and (stress_shift_delta is None or stress_shift_delta >= -tol)
+    )
+    performance_pass = (
+        paired_delta is not None and paired_delta >= 0.002
+        and wins is not None and wins >= 30
+        and no_harm
+    )
+    robustness_pass = result.kept
+
+    # Bootstrap CI for E2d deltas from per-fold delta vectors (Req 2).
+    # Each delta type uses its own per-fold delta vector; report n.
+    b_tl = baseline_scores.get("trial_like_c")
+    b_sc = baseline_scores.get("stress_c")
+    b_ssc = baseline_scores.get("stress_shift_c")
+
+    tl_deltas = [fr.trial_like_c - b_tl
+                 for fr in result.fold_results
+                 if fr.trial_like_c is not None and b_tl is not None]
+    stress_deltas = [fr.stress_c - b_sc
+                     for fr in result.fold_results
+                     if fr.stress_c is not None and b_sc is not None]
+    stress_shift_deltas = [fr.stress_shift_c - b_ssc
+                           for fr in result.fold_results
+                           if fr.stress_shift_c is not None and b_ssc is not None]
+
+    if tl_deltas:
+        lo, hi = _bootstrap_ci(tl_deltas)
+        print(f"E2d trial_like_delta bootstrap 95% CI (fold-level, n={len(tl_deltas)}): [{lo:+.4f}, {hi:+.4f}]")
+    if stress_deltas:
+        lo, hi = _bootstrap_ci(stress_deltas)
+        print(f"E2d stress_delta bootstrap 95% CI (fold-level, n={len(stress_deltas)}): [{lo:+.4f}, {hi:+.4f}]")
+    if stress_shift_deltas:
+        lo, hi = _bootstrap_ci(stress_shift_deltas)
+        print(f"E2d stress_shift_delta bootstrap 95% CI (fold-level, n={len(stress_shift_deltas)}): [{lo:+.4f}, {hi:+.4f}]")
+
+    print(f"E2d: registry_c={result.mean_registry_c:.4f}")
+    print(f"E2d: pooled_per_repeat_registry_c (BlendModel)={pooled_per_repeat_blend:.4f}")
+    print(f"E2d: pooled_per_repeat_registry_c (E2c OOF)={pooled_per_repeat_e2c_oof:.4f}")
+    print(f"E2d: pooled_per_repeat_registry_c (combined OOF)={pooled_per_repeat_combined_oof:.4f}")
+    print(f"E2d: combined_registry_c (exact from OOF)={combined_registry_c:.4f}")
+    if paired_delta is not None:
+        print(f"E2d: paired_delta={paired_delta:+.4f}")
+    if result.paired_delta_se is not None:
+        print(f"E2d: paired_delta_se={result.paired_delta_se:.4f}")
+    if wins is not None:
+        print(f"E2d: wins={wins}/50")
+    print(f"E2d: kept={result.kept}")
+    print(f"E2d: Robustness rule: {'PASS' if robustness_pass else 'FAIL'}")
+    print(f"E2d: Performance rule: {'PASS' if performance_pass else 'FAIL'}")
+    if paired_delta is not None and wins is not None:
+        print(
+            f"E2d: (paired_delta {paired_delta:+.4f} "
+            f"{'>= 0.002' if paired_delta >= 0.002 else '< 0.002'}, "
+            f"wins {wins} {'>= 30' if wins >= 30 else '< 30'})"
+        )
+
     return result
 
 

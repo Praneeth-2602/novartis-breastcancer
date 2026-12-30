@@ -14,6 +14,7 @@ from src.evaluation.experiment_log import (
     migrate_results_csv,
     SCHEMA_COLUMNS,
 )
+from src.evaluation.experiments import _clinical_cols, _load_data
 from src.utils import RESULTS_CSV
 
 RESULTS_PATH = RESULTS_CSV
@@ -239,3 +240,16 @@ def test_baseline_vs_itself_paired_delta_zero():
     assert rec.paired_delta == 0.0, f"baseline vs itself paired_delta={rec.paired_delta}, expected 0.0"
     assert rec.wins == 0, f"baseline vs itself wins={rec.wins}, expected 0"
     assert kept is True, f"baseline vs itself should be kept, got {kept}: {reason}"
+
+
+def test_e2c_clinical_column_count_expects_115():
+    """Req 5: E2c clinical column list must match the notebook's clinical list.
+
+    Prints the length and expects 115 columns (CORE p_/m_/r_/s_/e_/q_ prefixes).
+    """
+    X, _, _ = _load_data()
+    clinical_cols = _clinical_cols(X)
+    print(f"E2c clinical column count: {len(clinical_cols)}")
+    assert len(clinical_cols) == 115, (
+        f"Expected 115 clinical columns, got {len(clinical_cols)}: {clinical_cols}"
+    )

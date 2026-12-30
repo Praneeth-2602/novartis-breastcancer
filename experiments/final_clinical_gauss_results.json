@@ -1,0 +1,109 @@
+{
+  "frozen_baseline_fold_mean_c": 0.63139,
+  "results": [
+    {
+      "name": "E2c_115_uniform (3)",
+      "fold_mean_c": 0.63382,
+      "trial_fold_mean_c": 0.64122,
+      "stress_c": 0.63142,
+      "shift_c": 0.63207,
+      "runtime_50f_s": 33.65,
+      "vs_e2c": {
+        "delta": 0.0,
+        "se": 0.0,
+        "wins": 0,
+        "ci_95": [
+          0.0,
+          0.0
+        ]
+      },
+      "vs_base": {
+        "delta": 0.00243,
+        "se": 0.00194,
+        "wins": 30,
+        "ci_95": [
+          -0.00768,
+          0.01382
+        ]
+      }
+    },
+    {
+      "name": "E2c_115_gauss (3)",
+      "fold_mean_c": 0.63446,
+      "trial_fold_mean_c": 0.64156,
+      "stress_c": 0.63224,
+      "shift_c": 0.63257,
+      "runtime_50f_s": 33.65,
+      "vs_e2c": {
+        "delta": 0.00065,
+        "se": 0.00017,
+        "wins": 34,
+        "ci_95": [
+          -0.00062,
+          0.00162
+        ]
+      },
+      "vs_base": {
+        "delta": 0.00307,
+        "se": 0.00199,
+        "wins": 30,
+        "ci_95": [
+          -0.00737,
+          0.01411
+        ]
+      }
+    },
+    {
+      "name": "Final_115_uniform (4)",
+      "fold_mean_c": 0.634,
+      "trial_fold_mean_c": 0.63929,
+      "stress_c": 0.63217,
+      "shift_c": 0.63261,
+      "runtime_50f_s": 39.92,
+      "vs_e2c": {
+        "delta": 0.00018,
+        "se": 0.00095,
+        "wins": 27,
+        "ci_95": [
+          -0.00642,
+          0.00428
+        ]
+      },
+      "vs_base": {
+        "delta": 0.00261,
+        "se": 0.00174,
+        "wins": 29,
+        "ci_95": [
+          -0.00816,
+          0.01166
+        ]
+      }
+    },
+    {
+      "name": "Final_115_gauss (4)",
+      "fold_mean_c": 0.63437,
+      "trial_fold_mean_c": 0.63963,
+      "stress_c": 0.63299,
+      "shift_c": 0.63299,
+      "runtime_50f_s": 39.92,
+      "vs_e2c": {
+        "delta": 0.00055,
+        "se": 0.001,
+        "wins": 26,
+        "ci_95": [
+          -0.00604,
+          0.00459
+        ]
+      },
+      "vs_base": {
+        "delta": 0.00298,
+        "se": 0.00176,
+        "wins": 29,
+        "ci_95": [
+          -0.00792,
+          0.01218
+        ]
+      }
+    }
+  ]
+}

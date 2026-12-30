@@ -1,0 +1,199 @@
+{
+  "metric": "mean_fold_c (50 frozen folds from experiments/baseline/folds.parquet)",
+  "frozen_baseline": {
+    "mean_fold_c": 0.63139,
+    "mean_trial_fold_c": 0.6347
+  },
+  "models": {
+    "E2c_repro_115": {
+      "mean_fold_c": 0.63382,
+      "mean_trial_fold_c": 0.64122,
+      "mean_stress_c": 0.63142,
+      "mean_shift_c": 0.63207,
+      "runtime_50f_s": 33.48
+    },
+    "E2c_115+ENetCox": {
+      "mean_fold_c": 0.63805,
+      "mean_trial_fold_c": 0.64347,
+      "mean_stress_c": 0.63636,
+      "mean_shift_c": 0.63687,
+      "runtime_50f_s": 242.11
+    },
+    "E2c_161": {
+      "mean_fold_c": 0.63675,
+      "mean_trial_fold_c": 0.64243,
+      "mean_stress_c": 0.63686,
+      "mean_shift_c": 0.63509,
+      "runtime_50f_s": 43.48
+    },
+    "E2c_161+ENetCox": {
+      "mean_fold_c": 0.64112,
+      "mean_trial_fold_c": 0.64528,
+      "mean_stress_c": 0.64043,
+      "mean_shift_c": 0.63948,
+      "runtime_50f_s": 468.73
+    }
+  },
+  "comparisons": [
+    {
+      "vs": "E2c_repro_115",
+      "fold_mean_delta": 0.00424,
+      "paired_se": 0.00076,
+      "wins": 39,
+      "boot_ci_95": [
+        -0.00149,
+        0.00718
+      ],
+      "ci_excludes_zero": false,
+      "cand": "E2c_115+ENetCox"
+    },
+    {
+      "vs": "E2c_161+ENetCox",
+      "fold_mean_delta": -0.00307,
+      "paired_se": 0.00087,
+      "wins": 17,
+      "boot_ci_95": [
+        -0.00853,
+        0.00065
+      ],
+      "ci_excludes_zero": false,
+      "cand": "E2c_115+ENetCox"
+    },
+    {
+      "vs": "Frozen_Baseline",
+      "fold_mean_delta": 0.00666,
+      "paired_se": 0.00209,
+      "wins": 32,
+      "boot_ci_95": [
+        -0.00482,
+        0.01652
+      ],
+      "ci_excludes_zero": false,
+      "cand": "E2c_115+ENetCox"
+    },
+    {
+      "vs": "E2c_repro_115",
+      "fold_mean_delta": 0.00731,
+      "paired_se": 0.00103,
+      "wins": 41,
+      "boot_ci_95": [
+        0.00077,
+        0.01277
+      ],
+      "ci_excludes_zero": true,
+      "cand": "E2c_161+ENetCox"
+    },
+    {
+      "vs": "E2c_161",
+      "fold_mean_delta": 0.00438,
+      "paired_se": 0.00087,
+      "wins": 39,
+      "boot_ci_95": [
+        -0.00184,
+        0.00729
+      ],
+      "ci_excludes_zero": false,
+      "cand": "E2c_161+ENetCox"
+    },
+    {
+      "vs": "Frozen_Baseline",
+      "fold_mean_delta": 0.00973,
+      "paired_se": 0.00192,
+      "wins": 36,
+      "boot_ci_95": [
+        -0.0006,
+        0.02007
+      ],
+      "ci_excludes_zero": false,
+      "cand": "E2c_161+ENetCox"
+    }
+  ],
+  "enet_diagnostics": {
+    "115": {
+      "label": "ENetCox_115",
+      "n_cols": 115,
+      "converged_folds": 50,
+      "fallback_folds": 0,
+      "fold_c_mean": 0.62423,
+      "fold_c_sd": 0.02143,
+      "fold_c_min": 0.5794,
+      "fold_c_max": 0.68995,
+      "folds_below_0.5": 0,
+      "nonzero_mean": 3.24,
+      "nonzero_min": 2,
+      "nonzero_max": 5,
+      "tie_frac_clean_mean": 0.0,
+      "tie_frac_stress_mean": 0.0,
+      "tie_frac_shift_mean": 0.00017,
+      "runtime_50f_s": 208.63,
+      "est_1fit_s": 4.17
+    },
+    "161": {
+      "label": "ENetCox_161",
+      "n_cols": 161,
+      "converged_folds": 50,
+      "fallback_folds": 0,
+      "fold_c_mean": 0.62401,
+      "fold_c_sd": 0.02145,
+      "fold_c_min": 0.58113,
+      "fold_c_max": 0.68855,
+      "folds_below_0.5": 0,
+      "nonzero_mean": 3.26,
+      "nonzero_min": 2,
+      "nonzero_max": 6,
+      "tie_frac_clean_mean": 0.0,
+      "tie_frac_stress_mean": 0.00017,
+      "tie_frac_shift_mean": 0.0,
+      "runtime_50f_s": 425.25,
+      "est_1fit_s": 8.51
+    }
+  },
+  "p2_cols": [
+    "p2_m_total_dur",
+    "p2_m_mean_dur",
+    "p2_m_max_dur",
+    "p2_m_min_dur",
+    "p2_m_gap_last_end",
+    "p2_m_span",
+    "p2_m_last_line_dur",
+    "p2_m_last_line_prog",
+    "p2_m_last_line_pd",
+    "p2_m_last_line_met",
+    "p2_m_n_met_lines",
+    "p2_m_prog_ratio",
+    "p2_is_late_mets_5y",
+    "p2_dx_to_first_med",
+    "p2_dx_to_first_met",
+    "p2_is_short_dfi_2y",
+    "p2_dx_to_first_rad",
+    "p2_dx_to_first_sur",
+    "p2_sur_to_last_med",
+    "p2_n_modalities",
+    "p2_has_any_mets_loc",
+    "p2_nmeta_ge2",
+    "p2_nmeta_ge3",
+    "p2_mets_x_ecog",
+    "p2_grade_x_mets",
+    "p2_denovo_x_nmeta",
+    "p2_age_x_ecog",
+    "p2_rec_sum",
+    "p2_ecog_ge2_any",
+    "p2_ecog_ge2_base",
+    "p2_ecog_range",
+    "p2_ecog_improved",
+    "p2_wt_loss_5pct",
+    "p2_wt_range_pct",
+    "p2_bmi_delta_pct",
+    "p2_bmi_low",
+    "p2_pp_base",
+    "p2_pp_dlate",
+    "p2_hr_range",
+    "p2_q_mean_all",
+    "p2_q_dlate_mean",
+    "p2_q_score1_range",
+    "p2_q_score2_range",
+    "p2_q_score3_range",
+    "p2_q_score4_range",
+    "p2_q_score5_range"
+  ]
+}

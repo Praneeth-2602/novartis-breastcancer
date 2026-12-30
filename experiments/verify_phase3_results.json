@@ -1,0 +1,531 @@
+{
+  "repro_check": {
+    "folds_source": "experiments/baseline/folds.parquet",
+    "stored_e2c_pooled_reg": 0.634128,
+    "stored_e2c_mean_fold": 0.63458,
+    "repro_115_pooled_reg": 0.633812,
+    "repro_115_mean_fold": 0.633825,
+    "max_abs_pred_diff": 0.5565217391304348,
+    "mean_fold_delta_vs_stored": -0.000754,
+    "wins_vs_stored": 21
+  },
+  "members_161": {
+    "CoxRidge_0.05": {
+      "name": "CoxRidge_0.05",
+      "pooled_reg": 0.6223494953157485,
+      "pooled_trial": 0.6345434204719236,
+      "mean_stress": 0.6219986528249966,
+      "mean_shift": 0.6224095078373739,
+      "runtime_50f_s": 9.19,
+      "est_1fit_s": 0.18
+    },
+    "CoxRidge_0.5": {
+      "name": "CoxRidge_0.5",
+      "pooled_reg": 0.6291892795505756,
+      "pooled_trial": 0.6363056932598454,
+      "mean_stress": 0.628175413050619,
+      "mean_shift": 0.6287141737313098,
+      "runtime_50f_s": 6.84,
+      "est_1fit_s": 0.14
+    },
+    "XGBCox": {
+      "name": "XGBCox",
+      "pooled_reg": 0.6297126819724006,
+      "pooled_trial": 0.6302609025874722,
+      "mean_stress": 0.6289291103173321,
+      "mean_shift": 0.6262618567223924,
+      "runtime_50f_s": 5.99,
+      "est_1fit_s": 0.12
+    },
+    "ETMart": {
+      "name": "ETMart",
+      "pooled_reg": 0.6235255614862464,
+      "pooled_trial": 0.6231697303732898,
+      "mean_stress": 0.6244472619263661,
+      "mean_shift": 0.6253042795882264,
+      "runtime_50f_s": 28.4,
+      "est_1fit_s": 0.57
+    },
+    "LGBMMart": {
+      "name": "LGBMMart",
+      "pooled_reg": 0.6233729907398032,
+      "pooled_trial": 0.6292057969229505,
+      "mean_stress": 0.6231126295281336,
+      "mean_shift": 0.621442613097202,
+      "runtime_50f_s": 12.98,
+      "est_1fit_s": 0.26
+    },
+    "RidgeMart": {
+      "name": "RidgeMart",
+      "pooled_reg": 0.6209179673244318,
+      "pooled_trial": 0.633388243988053,
+      "mean_stress": 0.6215767936731775,
+      "mean_shift": 0.620617777062233,
+      "runtime_50f_s": 5.47,
+      "est_1fit_s": 0.11
+    },
+    "PseudoObsRidge": {
+      "name": "PseudoObsRidge",
+      "pooled_reg": 0.6207345528005443,
+      "pooled_trial": 0.6310799437550677,
+      "mean_stress": 0.6212008093468738,
+      "mean_shift": 0.6206917207916417,
+      "runtime_50f_s": 5.68,
+      "est_1fit_s": 0.11
+    },
+    "ElasticNetCox": {
+      "name": "ElasticNetCox",
+      "pooled_reg": 0.607811245499987,
+      "pooled_trial": 0.6084634253984872,
+      "mean_stress": 0.6229486362504327,
+      "mean_shift": 0.6238198631057588,
+      "runtime_50f_s": 407.92,
+      "est_1fit_s": 8.16
+    }
+  },
+  "comparisons": [
+    {
+      "name": "E2c_plus_A_127",
+      "reg": 0.6356413975292015,
+      "trial": 0.6420672065359074,
+      "stress": 0.6337256919741086,
+      "shift": 0.6336587878940744,
+      "runtime_50f_s": 36.07,
+      "est_1fit_s": 0.72,
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00162,
+        "paired_se": 0.00048,
+        "wins": 36,
+        "pooled_delta": 0.00183,
+        "boot_ci_95": [
+          -0.00036,
+          0.00405
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.0023,
+        "shift_delta": 0.00161
+      }
+    },
+    {
+      "name": "E2c_161",
+      "reg": 0.6369614405692208,
+      "trial": 0.6417895741601749,
+      "stress": 0.6368428242860333,
+      "shift": 0.6350864499476261,
+      "runtime_50f_s": 43.58,
+      "est_1fit_s": 0.87,
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00292,
+        "paired_se": 0.00095,
+        "wins": 32,
+        "pooled_delta": 0.00315,
+        "boot_ci_95": [
+          -0.00168,
+          0.00985
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00541,
+        "shift_delta": 0.00304
+      }
+    },
+    {
+      "name": "E2c_161",
+      "members": [
+        "CoxRidge_0.05",
+        "XGBCox",
+        "ETMart"
+      ],
+      "reg": 0.6369614405692208,
+      "trial": 0.6417895741601749,
+      "stress": 0.6368428242860333,
+      "shift": 0.6350864499476261,
+      "runtime_50f_s": 43.58,
+      "est_1fit_s": 0.87,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": 0.0,
+        "paired_se": 0.0,
+        "wins": 0,
+        "pooled_delta": 0.0,
+        "boot_ci_95": [
+          0.0,
+          0.0
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.0,
+        "shift_delta": 0.0
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00292,
+        "paired_se": 0.00095,
+        "wins": 32,
+        "pooled_delta": 0.00315,
+        "boot_ci_95": [
+          -0.00168,
+          0.00985
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00541,
+        "shift_delta": 0.00304
+      }
+    },
+    {
+      "name": "E2c_161+ENetCox",
+      "members": [
+        "CoxRidge_0.05",
+        "XGBCox",
+        "ETMart",
+        "ElasticNetCox"
+      ],
+      "reg": 0.6407691166671767,
+      "trial": 0.6441386724964333,
+      "stress": 0.6404265421356199,
+      "shift": 0.6394811668181208,
+      "runtime_50f_s": 451.5,
+      "est_1fit_s": 9.03,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": 0.00438,
+        "paired_se": 0.00088,
+        "wins": 38,
+        "pooled_delta": 0.00381,
+        "boot_ci_95": [
+          -0.00184,
+          0.00729
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00358,
+        "shift_delta": 0.00439
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.0073,
+        "paired_se": 0.00102,
+        "wins": 41,
+        "pooled_delta": 0.00696,
+        "boot_ci_95": [
+          0.00077,
+          0.01277
+        ],
+        "ci_excludes_zero": true,
+        "stress_delta": 0.009,
+        "shift_delta": 0.00743
+      }
+    },
+    {
+      "name": "E2c_161+PseudoObs",
+      "members": [
+        "CoxRidge_0.05",
+        "XGBCox",
+        "ETMart",
+        "PseudoObsRidge"
+      ],
+      "reg": 0.6384520661799158,
+      "trial": 0.6448171013332512,
+      "stress": 0.6380060439522391,
+      "shift": 0.6365532054553565,
+      "runtime_50f_s": 49.26,
+      "est_1fit_s": 0.98,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": 0.00146,
+        "paired_se": 0.00063,
+        "wins": 34,
+        "pooled_delta": 0.00149,
+        "boot_ci_95": [
+          -0.00378,
+          0.00426
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00116,
+        "shift_delta": 0.00147
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00438,
+        "paired_se": 0.00111,
+        "wins": 31,
+        "pooled_delta": 0.00464,
+        "boot_ci_95": [
+          -0.00274,
+          0.01134
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00658,
+        "shift_delta": 0.0045
+      }
+    },
+    {
+      "name": "E2c_161+LGBM",
+      "members": [
+        "CoxRidge_0.05",
+        "XGBCox",
+        "ETMart",
+        "LGBMMart"
+      ],
+      "reg": 0.6362459120222452,
+      "trial": 0.6414649854769017,
+      "stress": 0.635841003687768,
+      "shift": 0.6342100146356882,
+      "runtime_50f_s": 56.56,
+      "est_1fit_s": 1.13,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": -0.00048,
+        "paired_se": 0.0005,
+        "wins": 23,
+        "pooled_delta": -0.00072,
+        "boot_ci_95": [
+          -0.00357,
+          0.0014
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": -0.001,
+        "shift_delta": -0.00088
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00244,
+        "paired_se": 0.00109,
+        "wins": 31,
+        "pooled_delta": 0.00243,
+        "boot_ci_95": [
+          -0.00326,
+          0.00899
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00441,
+        "shift_delta": 0.00216
+      }
+    },
+    {
+      "name": "Diverse_6",
+      "members": [
+        "CoxRidge_0.5",
+        "ElasticNetCox",
+        "XGBCox",
+        "LGBMMart",
+        "ETMart",
+        "PseudoObsRidge"
+      ],
+      "reg": 0.6412506092234668,
+      "trial": 0.6455999630507744,
+      "stress": 0.640711777751156,
+      "shift": 0.639839053856379,
+      "runtime_50f_s": 467.81,
+      "est_1fit_s": 9.36,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": 0.00459,
+        "paired_se": 0.00096,
+        "wins": 37,
+        "pooled_delta": 0.00429,
+        "boot_ci_95": [
+          -0.00206,
+          0.00768
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00387,
+        "shift_delta": 0.00475
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00751,
+        "paired_se": 0.00108,
+        "wins": 40,
+        "pooled_delta": 0.00744,
+        "boot_ci_95": [
+          0.00066,
+          0.0128
+        ],
+        "ci_excludes_zero": true,
+        "stress_delta": 0.00928,
+        "shift_delta": 0.00779
+      }
+    },
+    {
+      "name": "Diverse_7_AllFast",
+      "members": [
+        "CoxRidge_0.5",
+        "ElasticNetCox",
+        "XGBCox",
+        "LGBMMart",
+        "ETMart",
+        "RidgeMart",
+        "PseudoObsRidge"
+      ],
+      "reg": 0.6402922153602011,
+      "trial": 0.6458868327329084,
+      "stress": 0.640003295960468,
+      "shift": 0.6387715596026481,
+      "runtime_50f_s": 473.28,
+      "est_1fit_s": 9.47,
+      "vs_161": {
+        "vs": "E2c_161",
+        "paired_delta": 0.00349,
+        "paired_se": 0.00079,
+        "wins": 38,
+        "pooled_delta": 0.00333,
+        "boot_ci_95": [
+          -0.00178,
+          0.00636
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00316,
+        "shift_delta": 0.00369
+      },
+      "vs_115": {
+        "vs": "E2c_repro_115",
+        "paired_delta": 0.00641,
+        "paired_se": 0.00105,
+        "wins": 40,
+        "pooled_delta": 0.00648,
+        "boot_ci_95": [
+          0.00026,
+          0.01232
+        ],
+        "ci_excludes_zero": true,
+        "stress_delta": 0.00857,
+        "shift_delta": 0.00672
+      }
+    }
+  ],
+  "drop_one_ablations_D7": [
+    {
+      "dropped": "CoxRidge_0.5",
+      "reg": 0.6405244854857659,
+      "trial": 0.6456951586250781,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": 0.0003,
+        "paired_se": 0.00031,
+        "wins": 27,
+        "pooled_delta": 0.00023,
+        "boot_ci_95": [
+          -0.00168,
+          0.0017
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00037,
+        "shift_delta": 0.00015
+      }
+    },
+    {
+      "dropped": "ElasticNetCox",
+      "reg": 0.6371293154800446,
+      "trial": 0.6437856021184223,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": -0.00333,
+        "paired_se": 0.00048,
+        "wins": 8,
+        "pooled_delta": -0.00316,
+        "boot_ci_95": [
+          -0.00552,
+          3e-05
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": -0.00306,
+        "shift_delta": -0.00323
+      }
+    },
+    {
+      "dropped": "XGBCox",
+      "reg": 0.6403499002874828,
+      "trial": 0.6469827365007031,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": -3e-05,
+        "paired_se": 0.00026,
+        "wins": 23,
+        "pooled_delta": 6e-05,
+        "boot_ci_95": [
+          -0.00134,
+          0.00164
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": -0.00045,
+        "shift_delta": 0.00064
+      }
+    },
+    {
+      "dropped": "LGBMMart",
+      "reg": 0.6405853489702652,
+      "trial": 0.6459245517340477,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": 0.00029,
+        "paired_se": 0.00035,
+        "wins": 25,
+        "pooled_delta": 0.00029,
+        "boot_ci_95": [
+          -0.00163,
+          0.00174
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00033,
+        "shift_delta": 0.00046
+      }
+    },
+    {
+      "dropped": "ETMart",
+      "reg": 0.639569858801425,
+      "trial": 0.6460066611242828,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": -0.00064,
+        "paired_se": 0.0004,
+        "wins": 22,
+        "pooled_delta": -0.00072,
+        "boot_ci_95": [
+          -0.00264,
+          0.00149
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": -0.00064,
+        "shift_delta": -0.00091
+      }
+    },
+    {
+      "dropped": "RidgeMart",
+      "reg": 0.6412506092234668,
+      "trial": 0.6455999630507744,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": 0.0011,
+        "paired_se": 0.00042,
+        "wins": 33,
+        "pooled_delta": 0.00096,
+        "boot_ci_95": [
+          -0.0016,
+          0.00243
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": 0.00071,
+        "shift_delta": 0.00107
+      }
+    },
+    {
+      "dropped": "PseudoObsRidge",
+      "reg": 0.6390893080398661,
+      "trial": 0.6438217815684947,
+      "vs_D7": {
+        "vs": "Diverse_7_AllFast",
+        "paired_delta": -0.00102,
+        "paired_se": 0.0004,
+        "wins": 19,
+        "pooled_delta": -0.0012,
+        "boot_ci_95": [
+          -0.00368,
+          0.00127
+        ],
+        "ci_excludes_zero": false,
+        "stress_delta": -0.00103,
+        "shift_delta": -0.00104
+      }
+    }
+  ]
+}

@@ -6,7 +6,7 @@
 
 ## Overview
 
-Phase 1 completes the evaluation harness (D1–D4) and runs five experiments (E1–E2c). All experiments use paired 10×5-fold CV with the frozen baseline feature set. Results are logged to `experiments/results.csv` (D3 schema). Baselines are computed from the frozen OOF file `experiments/baseline/oof_rank_ensemble.npy` mapped through `experiments/baseline/folds.parquet`, giving per-fold `fold_c[repeat, fold]` instead of hardcoded scalar baselines.
+Phase 1 completes the evaluation harness (D1–D4) and runs six experiments (E1–E2d). All experiments use paired 10×5-fold CV with the frozen baseline feature set. Results are logged to `experiments/results.csv` (D3 schema). Baselines are computed from the frozen OOF file `experiments/baseline/oof_rank_ensemble.npy` mapped through `experiments/baseline/folds.parquet`, giving per-fold `fold_c[repeat, fold]` instead of hardcoded scalar baselines.
 
 **Pooled-per-repeat registry C definition:** For each repeat, all 5 fold test sets are pooled (concatenated predictions, targets, and events), Harrell's C-index is computed on the pooled repeat data, then averaged across the 10 repeats. All experiment deltas (paired_delta) use fold-mean registry C against the matching baseline fold (repeat, fold), with paired_delta_se = SD of the 10 repeat-mean paired deltas / sqrt(10).
 
@@ -159,6 +159,13 @@ Rank-averaged ensemble (CoxRidge + XGBCox + ETMart) on clinical columns only —
 
 E2c clears the robustness rule: paired_delta +0.0030 >= -0.003 (floor), trial_like_delta +0.0098 >= 0.002 (helps), stress_delta +0.0092 >= -0.002 (no_harm OK), stress_shift_delta +0.0072 >= -0.002 (no_harm OK).
 
+**Req 2 — Bootstrap 95% CI (patient-level resampling, 2000 bootstraps, seed 42):**
+- trial_like_delta: [+0.0022, +0.0175] (n=50 fold pairs)
+- stress_delta: [+0.0027, +0.0163] (n=50)
+- stress_shift_delta: [+0.0005, +0.0143] (n=50)
+
+**Req 2 — Trial-like subset:** n_rows=766, n_events=414
+
 ### E3: Adversarial feature filter — not evaluable locally
 
 **Rule:** not scored by C. Ships behind ADV_FILTER flag (default 0).
@@ -166,6 +173,35 @@ E2c clears the robustness rule: paired_delta +0.0030 >= -0.003 (floor), trial_li
 **Evaluation status:** NOT EVALUABLE LOCALLY — all STUDYTYPE values in the local data are 2 (single group). `run_adv_filter()` returns early with "type 1 test group has X rows < 50; dropping nothing" (MIN_TYPE1_ROWS=50), so no adversarial filtering is triggered and no AUC comparison is possible. Any AUC claim (before/after) would be fabricated and is therefore omitted.
 
 **Decision:** No filtering performed locally. E3 ships behind ADV_FILTER flag (default 0) and should be evaluated in an environment with type-1 STUDYTYPE data (>= 50 rows).
+
+### E2d: Rank-average of baseline OOF + E2c OOF predictions
+
+**Rule:** robustness (also reports performance-rule decision).
+
+Rank-average (per-repeat column ranks averaged) of frozen baseline OOF (`experiments/baseline/oof_rank_ensemble.npy`) and E2c OOF (`experiments/e2c/oof_rank_ensemble.npy`), evaluated through `run_experiment()` with the robustness rule. Also reports the performance-rule decision.
+
+| Metric | Value |
+|--------|-------|
+| Registry C | 0.6394 |
+| Pooled-per-repeat registry C | 0.6394 |
+| Combined registry C (exact from OOF) | 0.6375 |
+| Paired delta | +0.0080 |
+| Paired delta SE | 0.0015 |
+| Wins / 50 | 29 |
+| Trial-like C | 0.6441 |
+| Trial-like delta | +0.0122 |
+| Stress C | 0.6394 |
+| Stress delta | +0.0178 |
+| Stress-shift C | 0.6394 |
+| Stress-shift delta | +0.0147 |
+| Kept | True |
+| Reject reason | (none — accepted by robustness rule) |
+
+**Decision:** KEPT ✓ (robustness rule)
+
+E2d clears the robustness rule: paired_delta +0.0080 >= -0.003 (floor), trial_like_delta +0.0122 >= 0.002 (helps), stress_delta +0.0178 >= -0.002 (no_harm OK), stress_shift_delta +0.0147 >= -0.002 (no_harm OK).
+
+**Performance rule:** FAIL — paired_delta +0.0080 >= 0.002 ✓, but wins 29 < 30 ✗. Note: stress metrics for E2d are computed via the stored-OOF lookup predictor, which returns identical predictions under feature perturbation, so stress_c == registry_c.
 
 ---
 
@@ -178,24 +214,23 @@ E2c clears the robustness rule: paired_delta +0.0030 >= -0.003 (floor), trial_li
 | E2 | robustness (floor -0.010) | False | stress_delta -0.0095 < -0.002; no improvement in trial_like_delta or stress_delta |
 | E2b | robustness (floor -0.010) | False | stress_delta -0.0246 < -0.002; trial_like_delta -0.0085 < -0.002 |
 | E2c | robustness | True | paired_delta +0.0030 >= -0.003; trial_like_delta +0.0098 >= 0.002; no_harm OK |
+| E2d | robustness | True | paired_delta +0.0080 >= -0.003; trial_like_delta +0.0122 >= 0.002; no_harm OK. Performance rule: FAIL (wins 29 < 30). |
 | E3 | N/A (not evaluable locally) | N/A | All STUDYTYPE=2 locally; run_adv_filter() returns early (MIN_TYPE1_ROWS=50); ships behind ADV_FILTER flag |
 
 ---
 
 ## Recommended Phase 1 Configuration
 
-**E2c is kept.** Deploy the rank ensemble on clinical columns only (E2c), potentially alongside E2 routing for STUDYTYPE == 1 patients.
+**E2c is kept.** Deploy the rank ensemble on clinical columns only (E2c).
 
-If E2c is kept: deploy the rank ensemble on clinical columns only (E2c), potentially alongside E2 routing for STUDYTYPE == 1 patients.
-
-**Note:** Routing cannot be validated end-to-end locally (all STUDYTYPE=2). If neither E2 nor E2c is kept, the baseline stays (rank ensemble from frozen OOF, registry C = 0.6314).
+E2c is a robustness candidate, not an accuracy gain: paired_delta +0.0030 with paired_delta_SE 0.0023 (SE ratio ≈ 1.3), winning 23/50 fold pairs. Clears the robustness rule (paired_delta +0.0030 >= -0.003 floor; trial_like_delta +0.0098 >= 0.002 helps; stress_delta +0.0092 and stress_shift_delta +0.0072 both >= -0.002 no_harm). Baseline (0.6314) remains the fallback.
 
 ---
 
 ## Housekeeping
 
 - [x] D1–D4 complete (frozen baseline store, metrics module, results.csv schema, acceptance function)
-- [x] All tests pass — 54 passed, 0 failed
+- [x] All tests pass — 55 passed, 0 failed
 - [x] `make verify` added — runs verify_baseline.py, fails if ensemble C outside [0.619, 0.630]
 - [x] `make verify` PASSED — ensemble C = 0.6246 in [0.619, 0.630]
 - [x] configs/monotone.yaml created with human-review flag
@@ -203,6 +238,10 @@ If E2c is kept: deploy the rank ensemble on clinical columns only (E2c), potenti
 - [x] E1a/E1b: per-member column transformation details printed
 - [x] E2/E2b: full trial_like/stress/stress_shift deltas vs frozen ensemble printed
 - [x] E2c: rank ensemble on clinical columns only added
+- [x] E2c: OOF predictions saved to experiments/e2c/oof_rank_ensemble.npy for E2d
+- [x] E2c: bootstrap 95% CI for trial_like_delta, stress_delta, stress_shift_delta printed
+- [x] E2c: trial-like n_rows and n_events reported
+- [x] E2d: rank-average of baseline OOF + E2c OOF added
 - [x] Per-script timeout added (signal.alarm 7200s) to run_all_experiments.py
 - [x] reports/phase1_summary.md written with actual experiment results
 

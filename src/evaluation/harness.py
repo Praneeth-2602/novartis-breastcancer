@@ -23,6 +23,8 @@ from sklearn.model_selection import RepeatedKFold
 
 from .experiment_log import ExperimentRecord, accept, accept_reason, log_experiment
 
+STUDYTYPE_COL = "STUDYTYPE"
+
 
 def _config_hash(idea: str, change: str, rule: str,
                  robust_delta_floor: Optional[float] = None) -> str:
@@ -281,9 +283,13 @@ def run_experiment(
     se_registry_c = float(np.nanstd(registry_scores, ddof=1) / np.sqrt(len(registry_scores))) if len(registry_scores) > 1 else float("nan")
     registry_c_sd = float(np.nanstd(registry_scores, ddof=1)) if len(registry_scores) > 1 else float("nan")
 
-    mean_trial_like_c = float(np.nanmean(trial_like_scores)) if trial_like_scores else None
-    mean_stress_c = float(np.nanmean(stress_scores)) if stress_scores else None
-    mean_stress_shift_c = float(np.nanmean(stress_shift_scores)) if stress_shift_scores else None
+    def _mean_non_none(scores):
+        valid = [v for v in scores if v is not None]
+        return float(np.nanmean(valid)) if valid else None
+
+    mean_trial_like_c = _mean_non_none(trial_like_scores)
+    mean_stress_c = _mean_non_none(stress_scores)
+    mean_stress_shift_c = _mean_non_none(stress_shift_scores)
     mean_spearman = None
     if spearman_scores:
         valid = [v for v in spearman_scores if v is not None]
@@ -428,20 +434,54 @@ def run_experiment(
     return result
 
 
+# Columns that must never be perturbed by stress tests:
+#  - STUDYTYPE: group column used for per-STUDYTYPE ranking in BlendModel;
+#    perturbing it breaks group membership and collapses C-index to ~0.5.
+#  - Binary / flag columns (0/1 only): multiplicative jitter makes them non-binary.
+#  - Count / schedule columns: counts should not be jittered multiplicatively.
+STRESS_EXCLUDE_PREFIXES = ("n_", "SAEOC_", "SAEHLG_", "CTCSOC_", "CTCHLG_",
+                           "MHSOC_", "MHHLG_", "CMATC_")
+
+
+def _stress_exclude_cols(X: pd.DataFrame) -> list[str]:
+    """Return columns to exclude from stress perturbation.
+
+    Always excludes STUDYTYPE (group column) plus binary/flag and count
+    columns whose semantics break under multiplicative jitter. Returns the
+    list of column names that WILL be perturbed (for logging/verification).
+    """
+    all_numeric = X.select_dtypes(include="number").columns.tolist()
+    exclude = set()
+    if STUDYTYPE_COL in all_numeric:
+        exclude.add(STUDYTYPE_COL)
+    for c in all_numeric:
+        if c in exclude:
+            continue
+        vals = X[c].dropna()
+        if len(vals) > 0 and set(vals.unique()).issubset({0, 1}):
+            exclude.add(c)  # binary flag — don't jitter
+        if any(c.startswith(p) for p in STRESS_EXCLUDE_PREFIXES):
+            exclude.add(c)  # schedule / sparse flag — don't jitter
+    return [c for c in all_numeric if c not in exclude]
+
+
 def _stress_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
                   e_test: Optional[np.ndarray], jitter: float = 0.05) -> Optional[float]:
     """Stress test: add small Gaussian noise to continuous features.
 
     Simulates trial-style recording changes; a robust model's C-index should
-    not collapse under small perturbations.
+    not collapse under small perturbations. STUDYTYPE and flag/count columns
+    are excluded from perturbation.
     """
     try:
         X_pert = X_test.copy()
-        numeric = X_pert.select_dtypes(include="number").columns
-        if len(numeric) == 0:
+        perturb_cols = _stress_exclude_cols(X_pert)
+        if len(perturb_cols) == 0:
             return None
+        print(f"  [stress] perturbing {len(perturb_cols)} columns: {perturb_cols[:8]}"
+              + (" ..." if len(perturb_cols) > 8 else ""))
         rng = np.random.default_rng(0)
-        X_pert[numeric] = X_pert[numeric] * (1 + jitter * rng.standard_normal(X_pert[numeric].shape))
+        X_pert[perturb_cols] = X_pert[perturb_cols] * (1 + jitter * rng.standard_normal(X_pert[perturb_cols].shape))
         if hasattr(model, "predict_proba"):
             y_pred = model.predict_proba(X_pert)[:, 1]
         else:
@@ -459,7 +499,8 @@ def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
     Simulates trial-population distribution shift (registry vs trial) rather
     than random jitter. A robust model's C-index should not collapse under
     small systematic shifts. The perturbation stays on raw features — it is
-    NOT moved after TypeRankNorm.
+    NOT moved after TypeRankNorm. STUDYTYPE and flag/count columns are
+    excluded from perturbation.
 
     Returns
     -------
@@ -475,9 +516,11 @@ def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
 
     try:
         X_shifted = X_test.copy()
-        numeric = X_shifted.select_dtypes(include="number").columns
-        if len(numeric) == 0:
+        perturb_cols = _stress_exclude_cols(X_shifted)
+        if len(perturb_cols) == 0:
             return None, None, None
+        print(f"  [stress_shift] perturbing {len(perturb_cols)} columns: {perturb_cols[:8]}"
+              + (" ..." if len(perturb_cols) > 8 else ""))
 
         # Clean predictions
         if hasattr(model, "predict_proba"):
@@ -485,8 +528,8 @@ def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
         else:
             y_clean = model.predict(X_test)
 
-        # Shifted predictions (all numeric columns shifted)
-        X_shifted[numeric] = X_shifted[numeric] + shift
+        # Shifted predictions (only non-excluded columns shifted)
+        X_shifted[perturb_cols] = X_shifted[perturb_cols] + shift
         if hasattr(model, "predict_proba"):
             y_shifted = model.predict_proba(X_shifted)[:, 1]
         else:
@@ -504,7 +547,7 @@ def _stress_shift_score(model, X_test: pd.DataFrame, y_test: np.ndarray,
         n_cols_used = None
         if check_cols:
             n_cols_used = 0
-            for col in numeric:
+            for col in perturb_cols:
                 X_col_shifted = X_test.copy()
                 X_col_shifted[col] = X_col_shifted[col] + shift
                 if hasattr(model, "predict_proba"):

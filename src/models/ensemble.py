@@ -147,3 +147,49 @@ class Panel:
         return np.column_stack([old, 0.76 * old + 0.24 * pair,
                                 0.78 * old + 0.22 * small,
                                 0.55 * old + 0.15 * (pair + small)])
+
+
+class BlendModel:
+    """Per-STUDYTYPE rank average of [baseline rank ensemble, E2c clinical-only rank ensemble].
+
+    Wraps two :class:`RankEnsemble` models:
+      - baseline: full feature set (STUDYTYPE column dropped before fitting members,
+        since STUDYTYPE is used only for grouping, not as a feature)
+      - e2c: clinical-only columns (``_clinical_cols``)
+
+    ``fit(X, T, E)`` fits both rank ensembles. ``predict(X)`` returns the
+    per-STUDYTYPE rank average: within each STUDYTYPE group, predictions from
+    each model are ranked separately via :func:`rank01`, then the two ranks are
+    averaged. If X has no STUDYTYPE column, falls back to a plain rank average.
+    """
+
+    def __init__(self, baseline_factory, e2c_factory, clinical_cols):
+        self.baseline_factory = baseline_factory
+        self.e2c_factory = e2c_factory
+        self.clinical_cols = clinical_cols
+        self.baseline = None
+        self.e2c = None
+
+    def _drop_studytype(self, X: pd.DataFrame) -> pd.DataFrame:
+        if "STUDYTYPE" in X.columns:
+            return X.drop(columns=["STUDYTYPE"])
+        return X
+
+    def fit(self, X: pd.DataFrame, T, E):
+        self.baseline = self.baseline_factory().fit(self._drop_studytype(X), T, E)
+        self.e2c = self.e2c_factory().fit(X[self.clinical_cols], T, E)
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        if self.baseline is None or self.e2c is None:
+            raise ValueError("Model not fitted")
+        base_pred = self.baseline.predict(self._drop_studytype(X))
+        e2c_pred = self.e2c.predict(X[self.clinical_cols])
+        blended = np.zeros(len(X), dtype=float)
+        if "STUDYTYPE" in X.columns:
+            for st in X["STUDYTYPE"].unique():
+                mask = X["STUDYTYPE"] == st
+                blended[mask] = (rank01(base_pred[mask]) + rank01(e2c_pred[mask])) / 2.0
+        else:
+            blended = (rank01(base_pred) + rank01(e2c_pred)) / 2.0
+        return blended

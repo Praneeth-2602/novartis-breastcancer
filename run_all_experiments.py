@@ -17,6 +17,7 @@ from src.evaluation.experiments import (
     run_e2,
     run_e2b,
     run_e2c,
+    run_e2d,
 )
 
 
@@ -61,6 +62,12 @@ def main():
     print()
 
     print("=" * 60)
+    print("Running E2d: Rank-average of baseline OOF + E2c OOF")
+    print("=" * 60)
+    result_e2d = run_e2d(baseline_scores=baseline_scores)
+    print()
+
+    print("=" * 60)
     print("SUMMARY")
     print("=" * 60)
     for label, r in [
@@ -69,6 +76,7 @@ def main():
         ("E2", result_e2),
         ("E2b", result_e2b),
         ("E2c", result_e2c),
+        ("E2d", result_e2d),
     ]:
         print(f"\n{label}:")
         print(f"  registry_c={r.mean_registry_c:.4f}")
